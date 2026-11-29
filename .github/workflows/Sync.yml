@@ -150,6 +150,16 @@ jobs:
             rm -rf daed/.git
           fi
 
+      - name: Sync luci-theme-carbon
+        run: |
+          git clone --depth 1 https://github.com/mrjoechen/luci-theme-carbon.git /tmp/carbon || true
+          if [ -d "/tmp/carbon" ]; then
+            rm -rf luci-theme-carbon
+            mkdir -p luci-theme-carbon
+            cp -r /tmp/carbon/* luci-theme-carbon/
+            rm -rf luci-theme-carbon/.git
+          fi
+
       - name: Commit & Push changes
         run: |
           git add \
@@ -162,11 +172,11 @@ jobs:
             openwrt-passwall2 \
             openwrt-passwall-packages \
             luci-app-honk \
+            luci-app-daed \
+            luci-app-mesh \
             dae \
             daed \
-            luci-app-daed \
-            luci-app-mesh
-
+            luci-theme-carbon
           git diff --cached --quiet || {
             git commit -m "🔄 $(date -u '+%Y-%m-%d')"
             git push origin main
