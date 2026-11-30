@@ -100,14 +100,14 @@ jobs:
             rm -rf openwrt-passwall-packages/.git
           fi
 
-      - name: Sync luci-app-honk
+      - name: Sync luci-app-daeuniverse
         run: |
-          git clone --depth 1 https://github.com/QiuSimons/luci-app-honk.git /tmp/honk || true
-          if [ -d "/tmp/honk" ]; then
-            rm -rf luci-app-honk
-            mkdir -p luci-app-honk
-            cp -r /tmp/honk/* luci-app-honk/
-            rm -rf luci-app-honk/.git
+          git clone --depth 1 https://github.com/QiuSimons/luci-app-daeuniverse.git /tmp/daeuniverse || true
+          if [ -d "/tmp/daeuniverse" ]; then
+            rm -rf luci-app-daeuniverse
+            mkdir -p luci-app-daeuniverse
+            cp -r /tmp/daeuniverse/* luci-app-daeuniverse/
+            rm -rf luci-app-daeuniverse/.git
           fi
 
       - name: Sync luci-app-daed
@@ -171,7 +171,7 @@ jobs:
             luci-app-lanspeed \
             openwrt-passwall2 \
             openwrt-passwall-packages \
-            luci-app-honk \
+            luci-app-daeuniverse \
             luci-app-daed \
             luci-app-mesh \
             dae \
