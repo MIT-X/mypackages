@@ -1,4 +1,0 @@
-# /etc/daeuniverse/dae/config.d/subscription.dae
-subscription {
-    # sub: 'https://example.com/subscription'
-}
