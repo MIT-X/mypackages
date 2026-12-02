@@ -6,11 +6,11 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=dae
-PKG_VERSION:=2026.12.01~0ce85d1
+PKG_VERSION:=2026.12.02~7b62ec4
 PKG_RELEASE:=1
 
 DAE_SRC_URL:=https://github.com/olicesx/dae.git
-DAE_SRC_VERSION:=0ce85d1fb5f1d36ea733528ede38cc5f44ce59c3
+DAE_SRC_VERSION:=7b62ec451f114a564a2c44b451e9b7aaf91e944c
 DAE_SHORT_VERSION:=$(shell printf '%.7s' "$(DAE_SRC_VERSION)")
 
 PKG_LICENSE:=AGPL-3.0-only
