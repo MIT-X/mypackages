@@ -6,7 +6,7 @@ OpenWrt 透明代理 LuCI 插件，包含两个核心包：**honk**（`honk-core
 
 | 包 | 内容 |
 | --- | --- |
-| `luci-app-daeuniverse` | LuCI 界面、`/etc/init.d/daeuniverse` 服务脚本、`98-daeuniverse` 热插拔、RPCD 服务、`honk`/`dae` 默认配置与 Doona 面板（`DAEU_WITH_HONK` / `DAEU_WITH_DAE` 条件依赖，默认启用） |
+| `luci-app-daeuniverse` | LuCI 界面、服务脚本、热插拔、RPCD、默认配置与 Doona 面板 |
 | `honk` | 从 `daeuniverse/honk` `main` 指定 commit 编译的 `/usr/bin/honk-core` |
 | `dae` | 从 `olicesx/dae` `kdae` 指定 commit 编译的 `/usr/bin/dae` |
 
@@ -65,8 +65,8 @@ OpenWrt 透明代理 LuCI 插件，包含两个核心包：**honk**（`honk-core
 ./dae/build_dae_core.sh aarch64_generic
 ```
 
-`dae/Makefile` 与 honk 一样打包 `dae/files/dae.bin`：文件存在时直接使用，CI 与 release 走这条路径；不存在时由 `build_dae_core.sh` 在构建主机上编译，需要上面的工具链和网络。旧的 `bpf-headers` 源码路径已删除，选中 `dae` 时不依赖构建树的 LLVM 工具链。
-从裸仓库编固件时，先执行上面的命令生成 `dae/files/dae.bin`，或直接安装 release 里的 `.ipk` / `.apk`。
+两个核心包均使用预编译二进制。复用产物时须保留对应 `.stamp`；脚本核对源码、架构、构建参数、脚本摘要与二进制 SHA-256，并检查静态 ELF。校验不通过时重新构建，需要上述工具链和网络。
+从源码编固件时，先预编译所需核心；也可直接安装 release 提供的 `.ipk` / `.apk`。
 
 ### 3. 编译 OpenWrt 包
 
@@ -80,13 +80,34 @@ make package/luci-app-daeuniverse/compile V=s
 
 在 `menuconfig` 中取消 `DAEU_WITH_HONK` 或 `DAEU_WITH_DAE` 可只打包一个核心。
 
+## Honk 配置布局
+
+全局设置支持“合并配置”和“拆分配置”，`config.d/api.dae` 始终独立。
+
+- 合并：其他生效配置写入主文件，隐藏 DNS、节点和路由编辑页。
+- 拆分：DNS 写入 `dns.dae`，节点、订阅和分组写入 `node.dae`，路由写入 `route.dae`，其余段落留在主文件，并恢复对应编辑页。
+
+段落顺序保留，不按名称去重。操作前先保存或撤销页面修改；转换后点击“重载并刷新”。写入失败会回滚，重载失败会保留错误和备份路径。
+
+备份最多 3 份、合计 16 MiB，超限时删除最早的备份，包括失败转换的备份。单份备份超限或清理失败时停止转换。
+
+仅支持默认路径下的 Honk 文件配置，不支持数据库模式、外部或嵌套 include；无法转换时会报错。
+
 ## Doona 控制面板
 
 ![Doona 控制面板](PIC/PIC.jpg)
 
 Doona 静态资源随 `luci-app-daeuniverse` 安装到 `/etc/daeuniverse/doona`，两个核心的原生 API 默认指向该目录。
 
+两个核心默认监听 `0.0.0.0:9527`，固定 secret 为 `dae114514`。
+
+面板下载依赖 `curl` 和 InfoZIP `unzip`，通过公开 release 页面读取实际资源链接。
+
+DAE 托管编辑要求入口仅包含 `config.d/*.dae` 和 `api.dae` 两个相对 include；其他布局请使用核心原生管理方式。Honk 没有离线完整配置校验命令，插件只校验 API 字段。重载后请检查服务日志，确认核心接受了新配置。
+
 ## 更新上游版本
+
+在开发主机运行以下脚本更新核心版本和面板资源：
 
 ```bash
 ./scripts/update_honk_version.sh
