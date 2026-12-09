@@ -3,7 +3,6 @@
    ========================================================================== */
 
 .cb-update [hidden] { display: none !important; }
-.cb-update { max-width: 920px; }
 
 /* Groups: a small heading over one card of rows (system preferences style) */
 .cb-update .cb-set-group { margin: 22px 0 0; }
@@ -53,6 +52,8 @@
 .cb-update .cb-set-sub { margin: 3px 0 0; }
 .cb-update .cb-set-sub:empty { display: none; }
 .cb-update .cb-set-control { flex: 0 1 auto; display: flex; justify-content: flex-end; min-width: 0; max-width: 100%; }
+.cb-update .cb-set-control > .cb-lb,
+.cb-update .cb-set-control > select { min-width: 10rem; max-width: 100%; height: 34px; margin: 0; }
 /* rows with a text field or picker give the control more room */
 .cb-update .cb-set-wide .cb-set-control { flex: 0 1 26rem; }
 .cb-update .cb-set-wide .cb-update-field { flex: 1 1 auto; justify-content: flex-end; }

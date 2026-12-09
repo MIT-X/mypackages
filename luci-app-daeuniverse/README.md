@@ -80,6 +80,22 @@ make package/luci-app-daeuniverse/compile V=s
 
 在 `menuconfig` 中取消 `DAEU_WITH_HONK` 或 `DAEU_WITH_DAE` 可只打包一个核心。
 
+## CI 缓存
+
+CI 按目标架构分别保存 Zig 编译缓存，每组只保留创建时间最新的一份；Zig 编译器下载包按宿主架构保留最新一份。SDK 的下载、签名与校验和验证、解压在 Docker 构建阶段完成，初始化后的镜像由上游 Action 的 GitHub Actions 缓存复用，运行时不再重复初始化。
+
+SDK 按目标架构和 OpenWrt 大版本分组（24 与 25 分开），每组只保留最新的一份缓存索引；镜像引用的共享数据层需要一起保留。旧版 SDK 的数据层由 GitHub 按未访问时间淘汰。清理在所有缓存生产任务及其 post 步骤完成后执行，新缓存上传失败时保留原有最新项。同一 ref 的工作流串行执行；其他 ref 和未识别的缓存不会删除。旧的共享 Zig 缓存保留最新一份，直到两个架构都已保存对应版本的新缓存后移除。
+
+手动检查或清理（需要带 Actions 缓存权限的 `GH_TOKEN`）：
+
+```bash
+python3 scripts/prune_ci_caches.py --repo QiuSimons/luci-app-daeuniverse --ref refs/heads/master
+# 确认预览后应用；不传 --apply 只预览
+python3 scripts/prune_ci_caches.py --repo QiuSimons/luci-app-daeuniverse --ref refs/heads/master --apply
+```
+
+GitHub 会淘汰超过 7 天未访问的缓存；仓库额度不足时也可能提前淘汰，命中缓存不会永久占用空间。
+
 ## Honk 配置布局
 
 全局设置支持“合并配置”和“拆分配置”，`config.d/api.dae` 始终独立。
@@ -87,7 +103,7 @@ make package/luci-app-daeuniverse/compile V=s
 - 合并：其他生效配置写入主文件，隐藏 DNS、节点和路由编辑页。
 - 拆分：DNS 写入 `dns.dae`，节点、订阅和分组写入 `node.dae`，路由写入 `route.dae`，其余段落留在主文件，并恢复对应编辑页。
 
-段落顺序保留，不按名称去重。操作前先保存或撤销页面修改；转换后点击“重载并刷新”。写入失败会回滚，重载失败会保留错误和备份路径。
+段落顺序保留，不按名称去重；转换生成的非 API 文件会统一为四空格缩进，行内内容不变。操作前先保存或撤销页面修改；转换后点击“重载并刷新”。写入失败会回滚，重载失败会保留错误和备份路径。
 
 备份最多 3 份、合计 16 MiB，超限时删除最早的备份，包括失败转换的备份。单份备份超限或清理失败时停止转换。
 
