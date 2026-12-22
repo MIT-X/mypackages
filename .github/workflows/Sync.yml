@@ -170,6 +170,16 @@ jobs:
             rm -rf luci-theme-maofan/.git
           fi
 
+      - name: Sync zmesh
+        run: |
+          git clone --depth 1 https://github.com/fxfall/zmesh.git /tmp/zmesh || true
+          if [ -d "/tmp/zmesh" ]; then
+            rm -rf zmesh
+            mkdir -p zmesh
+            cp -r /tmp/zmesh/* zmesh/
+            rm -rf zmesh/.git
+          fi
+
       - name: Commit & Push changes
         run: |
           git add \
@@ -187,7 +197,8 @@ jobs:
             dae \
             daed \
             luci-theme-carbon \
-            luci-theme-maofan
+            luci-theme-maofan \
+            zmesh
           git diff --cached --quiet || {
             git commit -m "🔄 $(date -u '+%Y-%m-%d')"
             git push origin main
