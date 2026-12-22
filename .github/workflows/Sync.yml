@@ -160,6 +160,16 @@ jobs:
             rm -rf luci-theme-carbon/.git
           fi
 
+      - name: Sync luci-theme-maofan
+        run: |
+          git clone --depth 1 https://github.com/huladabang/luci-theme-maofan.git /tmp/maofan || true
+          if [ -d "/tmp/maofan" ]; then
+            rm -rf luci-theme-maofan
+            mkdir -p luci-theme-maofan
+            cp -r /tmp/maofan/* luci-theme-maofan/
+            rm -rf luci-theme-maofan/.git
+          fi
+
       - name: Commit & Push changes
         run: |
           git add \
@@ -176,7 +186,8 @@ jobs:
             luci-app-mesh \
             dae \
             daed \
-            luci-theme-carbon
+            luci-theme-carbon \
+            luci-theme-maofan
           git diff --cached --quiet || {
             git commit -m "🔄 $(date -u '+%Y-%m-%d')"
             git push origin main
