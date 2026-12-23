@@ -237,6 +237,13 @@ struct zmesh_intent_ir {
 	bool     roam_11v;
 	bool     roam_11r;
 	uint16_t mdid;
+	bool     split_band;
+	char     ssid_5g[33];
+	char     passphrase_5g[65];
+	uint8_t  akm_mask_5g;
+	char     ssid_5gh[33];
+	char     passphrase_5gh[65];
+	uint8_t  akm_mask_5gh;
 };
 
 struct zmesh_roam_req_ir {

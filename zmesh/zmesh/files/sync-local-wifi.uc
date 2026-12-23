@@ -149,9 +149,57 @@ if (length(ARGV) >= 4 && ARGV[0] == '--derive-kh') {
 }
 
 const force = ('--force' in ARGV);
+const do_restore = ('--restore' in ARGV);
+const no_reload = ('--no-reload' in ARGV);
 const confdir = getenv('ZMESH_UCI_CONFDIR');
 const dry_run = (getenv('ZMESH_DRY_RUN') == '1');
 const uci = confdir ? cursor(confdir) : cursor();
+
+if (do_restore) {
+	let rchanged = false;
+	uci.load('wireless');
+	const del_secs = [];
+	const restore_jobs = [];
+	uci.foreach('wireless', 'wifi-iface', (s) => {
+		const sn = s['.name'] || '';
+		if (index(sn, 'zmesh_guest_') == 0 || index(sn, 'zmesh_iot_') == 0) {
+			push(del_secs, sn);
+			return;
+		}
+		if (index(sn, 'zmesh_') == 0)
+			return;
+		for (let k in keys(s)) {
+			if (index(k, 'zmesh_orig_') == 0 && length(k) > 11)
+				push(restore_jobs, { sec: sn, orig_key: k, opt: substr(k, 11), val: s[k] });
+		}
+	});
+	uci.foreach('wireless', 'wifi-device', (s) => {
+		const sn = s['.name'] || '';
+		for (let k in keys(s)) {
+			if (index(k, 'zmesh_orig_') == 0 && length(k) > 11)
+				push(restore_jobs, { sec: sn, orig_key: k, opt: substr(k, 11), val: s[k] });
+		}
+	});
+	for (let sn in del_secs) {
+		uci.delete('wireless', sn);
+		rchanged = true;
+	}
+	for (let j in restore_jobs) {
+		if (j.val == '__unset__')
+			uci.delete('wireless', j.sec, j.opt);
+		else
+			uci.set('wireless', j.sec, j.opt, j.val);
+		uci.delete('wireless', j.sec, j.orig_key);
+		rchanged = true;
+	}
+	if (rchanged) {
+		uci.commit('wireless');
+		if (!dry_run && !no_reload)
+			system('ubus call network reload >/dev/null 2>&1 || (/sbin/wifi reload >/dev/null 2>&1 &)');
+	}
+	exit(0);
+}
+
 uci.load('zmesh');
 const g = uci.get_all('zmesh', 'global') || {};
 
@@ -210,9 +258,20 @@ if (length(local_mac) >= 12) {
 
 let changed = false;
 
+function save_orig(sec, opt) {
+	if (!sec || index(sec, 'zmesh_') == 0 || index(opt, 'zmesh_orig_') == 0)
+		return;
+	const okey = `zmesh_orig_${opt}`;
+	if (uci.get('wireless', sec, okey) != null)
+		return;
+	const cur = uci.get('wireless', sec, opt);
+	uci.set('wireless', sec, okey, (cur == null) ? '__unset__' : cur);
+}
+
 function set_if_diff(sec, opt, val) {
 	const cur = uci.get('wireless', sec, opt);
 	if (('' + (cur ?? '')) !== ('' + val)) {
+		save_orig(sec, opt);
 		uci.set('wireless', sec, opt, '' + val);
 		changed = true;
 	}
@@ -221,6 +280,7 @@ function set_if_diff(sec, opt, val) {
 function del_if_set(sec, opt) {
 	const cur = uci.get('wireless', sec, opt);
 	if (cur != null) {
+		save_orig(sec, opt);
 		uci.delete('wireless', sec, opt);
 		changed = true;
 	}
@@ -241,6 +301,7 @@ function list_eq(a, b) {
 function set_list_if_diff(sec, opt, arr) {
 	const cur = uci.get('wireless', sec, opt);
 	if (!list_eq(cur, arr)) {
+		save_orig(sec, opt);
 		uci.set('wireless', sec, opt, arr);
 		changed = true;
 	}
@@ -495,7 +556,7 @@ for (let s in all_ifaces) {
 
 if (changed) {
 	uci.commit('wireless');
-	if (!dry_run)
+	if (!dry_run && !no_reload)
 		system('ubus call network reload >/dev/null 2>&1 || (/sbin/wifi reload >/dev/null 2>&1 &)');
 }
 exit(0);

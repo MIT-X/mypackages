@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zmesh
 PKG_VERSION:=1.1.0
-PKG_RELEASE:=1
+PKG_RELEASE:=8
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/include $(CURDIR)/src $(CURDIR)/files
 
@@ -27,9 +27,18 @@ define Package/zmesh/Default
   URL:=https://github.com/fxfall/zmesh
 endef
 
+# zmeshd hands struct zmesh_mod_host_api to the modules in libzmeshd_ir.so and
+# in zmesh-mod-*, and those builtin in the library are not version checked at
+# run time. The struct grows between releases, so only packages of the same
+# release may be installed together: zmeshd and the modules require this very
+# zmeshd-ir, and zmeshd-ir refuses the older zmeshd that did not say so yet
+# (apk only, opkg has no versioned conflict here).
+ZMESH_REL:=$(PKG_VERSION)-r$(PKG_RELEASE)
+
 define Package/zmeshd-ir
   $(call Package/zmesh/Default)
   TITLE:=ZMesh Modular IR Protocol Translator (libzmeshd_ir + profiles)
+  EXTRA_DEPENDS:=$(if $(CONFIG_USE_APK),!zmeshd (<$(ZMESH_REL)))
 endef
 
 define Package/zmeshd-ir/description
@@ -89,6 +98,7 @@ define Package/zmeshd
   $(call Package/zmesh/Default)
   TITLE:=ZMesh Controller Daemon (zmeshd)
   DEPENDS:=+ip-bridge +zmeshd-ir
+  EXTRA_DEPENDS:=zmeshd-ir (=$(ZMESH_REL))
 endef
 
 define Package/zmeshd/description
@@ -111,6 +121,7 @@ define Package/zmesh-mod-$(1)
   $$(call Package/zmesh/Default)
   TITLE:=zmeshd-ir Dynamic Module: $(2)
   DEPENDS:=+zmeshd-ir
+  EXTRA_DEPENDS:=zmeshd-ir (=$$(ZMESH_REL))
 endef
 
 define Package/zmesh-mod-$(1)/install
@@ -214,7 +225,7 @@ define Build/Compile
 		-o $(PKG_BUILD_DIR)/zmesh-upgrade
 	$(foreach m,$(DYN_MODS),$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) -fPIC -shared \
 		$(PKG_BUILD_DIR)/src/modules/proto_$(m).c \
-		-L$(PKG_BUILD_DIR) -lzmeshd_ir \
+		-L$(PKG_BUILD_DIR) -lzmeshd_ir $(TARGET_LDFLAGS) \
 		-o $(PKG_BUILD_DIR)/mod_$(m).so && ) true
 endef
 
@@ -232,7 +243,8 @@ define Package/zmeshd/install
 		$(1)/etc/config \
 		$(1)/etc/init.d \
 		$(1)/etc/hotplug.d/button \
-		$(1)/etc/uci-defaults
+		$(1)/etc/uci-defaults \
+		$(1)/lib/upgrade/keep.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zmeshd $(1)/usr/sbin/zmeshd
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zmesh-upgrade $(1)/usr/sbin/zmesh-upgrade
 	$(INSTALL_CONF) ./files/zmesh.config $(1)/etc/config/zmesh
@@ -241,6 +253,7 @@ define Package/zmeshd/install
 	$(INSTALL_BIN) ./files/90-zmesh-migrate $(1)/etc/uci-defaults/90-zmesh-migrate
 	$(INSTALL_BIN) ./files/sync-local-wifi.uc $(1)/usr/libexec/zmesh/sync-local-wifi
 	$(INSTALL_BIN) ./files/10-bridge-fdb.sh $(1)/usr/libexec/zmesh/hooks.d/roam.d/10-bridge-fdb.sh
+	$(INSTALL_DATA) ./files/zmeshd.keep $(1)/lib/upgrade/keep.d/zmeshd
 endef
 
 define Package/zmesh-ctl/install

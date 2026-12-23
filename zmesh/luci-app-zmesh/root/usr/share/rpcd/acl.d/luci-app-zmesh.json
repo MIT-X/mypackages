@@ -36,6 +36,7 @@
 					"save_node_override",
 					"save_advanced",
 					"mesh_action",
+					"rejoin",
 					"client_action",
 					"node_upgrade"
 				]

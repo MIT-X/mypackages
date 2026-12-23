@@ -255,6 +255,94 @@ function mesh_cfg_enabled() {
 	return (uci.get('zmesh', 'global', 'enabled') == '1');
 }
 
+function is_fttr_slave_local(uci_z) {
+	const cdir = getenv('ZMESH_UCI_CONFDIR');
+	const uci = uci_z || (cdir ? cursor(cdir) : cursor());
+	if (!uci_z)
+		uci.load('zmesh');
+	if (uci.get('zmesh', 'global', 'fttr_slave') == '1')
+		return true;
+	const nuci = cdir ? cursor(cdir) : cursor();
+	if (nuci.load('network') && nuci.get('network', 'lan', 'fttr_slave') == '1')
+		return true;
+	const br = uci.get('zmesh', 'global', 'bridge') || 'br-lan';
+	return access(`/sys/class/net/${br}/brif/pon`);
+}
+
+function user_disabled_set(uci_z) {
+	const cdir = getenv('ZMESH_UCI_CONFDIR');
+	const uci = uci_z || (cdir ? cursor(cdir) : cursor());
+	if (!uci_z)
+		uci.load('zmesh');
+	if (uci.get('zmesh', 'global', 'user_disabled') == '1')
+		return true;
+	const zu = cdir ? cursor(cdir) : cursor();
+	return zu.load('zte_mesh') && zu.get('zte_mesh', 'global', 'user_disabled') == '1';
+}
+
+function clear_user_disabled(uci_z) {
+	const cdir = getenv('ZMESH_UCI_CONFDIR');
+	const uci = uci_z || (cdir ? cursor(cdir) : cursor());
+	if (!uci_z)
+		uci.load('zmesh');
+	if (uci.get('zmesh', 'global', 'user_disabled') != null) {
+		uci.delete('zmesh', 'global', 'user_disabled');
+		if (!uci_z)
+			uci.commit('zmesh');
+	}
+	const zu = cdir ? cursor(cdir) : cursor();
+	if (zu.load('zte_mesh') && zu.get('zte_mesh', 'global', 'user_disabled') != null) {
+		zu.delete('zte_mesh', 'global', 'user_disabled');
+		zu.commit('zte_mesh');
+	}
+}
+
+function woe_status() {
+	const ppath = '/sys/module/mt7915e/parameters/zte_woe_en';
+	const supported = access(ppath);
+	if (!supported)
+		return { supported: false, active: false, configured: false, reboot_required: false };
+	const raw = trim('' + (readfile(ppath) || '1'));
+	const active = (raw != '0' && lc(raw) != 'n' && lc(raw) != 'false');
+	const mconf = '' + (readfile('/etc/modules.d/mt7915e') || '');
+	const configured = !match(mconf, /zte_woe_en\s*=\s*0\b/);
+	return {
+		supported: true,
+		active: active,
+		configured: configured,
+		reboot_required: (active != configured)
+	};
+}
+
+function woe_apply(want_on) {
+	if (getenv('ZMESH_DRY_RUN') == '1')
+		return woe_status();
+	const st = woe_status();
+	if (!st.supported)
+		return st;
+	const mpath = '/etc/modules.d/mt7915e';
+	const cur = '' + (readfile(mpath) || 'mt7915e\n');
+	const lines = split(cur, '\n');
+	const out = [];
+	let seen = false;
+	for (let ln in lines) {
+		const t = trim(ln);
+		if (match(t, /^mt7915e(\s|$)/)) {
+			if (!seen) {
+				let cleaned = replace(t, /\s*zte_woe_en=\S+/g, '');
+				push(out, want_on ? cleaned : `${cleaned} zte_woe_en=0`);
+				seen = true;
+			}
+		} else if (length(t) > 0) {
+			push(out, ln);
+		}
+	}
+	if (!seen)
+		push(out, want_on ? 'mt7915e' : 'mt7915e zte_woe_en=0');
+	writefile(mpath, join('\n', out) + '\n');
+	return woe_status();
+}
+
 function call_ctl(args) {
 	if (!access(CTL_BIN) || !access(SOCK_PATH))
 		return { ok: false, daemon_online: false, error: 'zmeshd 服务未就绪' };
@@ -295,10 +383,40 @@ function ensure_zmeshd(want_en, wait_ready, sync_ssid) {
 		system('/etc/init.d/zmeshd disable >/dev/null 2>&1; /etc/init.d/zmeshd stop >/dev/null 2>&1');
 		return false;
 	}
-	system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd restart >/dev/null 2>&1');
-	let ready = false;
+	let need_restart = true;
+	if (access(SOCK_PATH)) {
+		const cur = call_ctl([ 'dashboard' ]);
+		if (cur.daemon_online) {
+			let same_topo = true;
+			const run_raw = readfile('/var/run/zmesh/zmeshd.json');
+			if (run_raw) {
+				try {
+					const run_cfg = json(run_raw);
+					const uc = cursor();
+					const want_role = uc.get('zmesh', 'global', 'role') || 'controller';
+					const want_br = uc.get('zmesh', 'global', 'bridge') || 'br-lan';
+					if ((run_cfg.role || 'controller') != want_role ||
+					    (run_cfg.bridge || 'br-lan') != want_br)
+						same_topo = false;
+				} catch (e) {
+					same_topo = false;
+				}
+			} else {
+				same_topo = false;
+			}
+			if (same_topo) {
+				system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd reload >/dev/null 2>&1');
+				sleep(150);
+				if (call_ctl([ 'dashboard' ]).daemon_online)
+					need_restart = false;
+			}
+		}
+	}
+	if (need_restart)
+		system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd restart >/dev/null 2>&1');
+	let ready = !need_restart;
 	const tries = wait_ready ? 12 : 6;
-	for (let i = 0; i < tries; i++) {
+	for (let i = 0; !ready && i < tries; i++) {
 		if (access(SOCK_PATH)) {
 			const st = call_ctl([ 'dashboard' ]);
 			if (st.daemon_online) {
@@ -2300,6 +2418,8 @@ const methods = {
 					last_ts_ms: +(raw_rs.last_ts_ms || 0)
 				},
 				wpad_caps: probe_wpad_caps(),
+				fttr_slave: is_fttr_slave_local(uci),
+				fttr_user_disabled: user_disabled_set(uci),
 				nodes: cfg_en ? nodes : []
 			};
 		}
@@ -2408,6 +2528,7 @@ const methods = {
 				onboard_state: g.onboard_state || (g.enabled == '1' ? 'standalone' : 'unconfigured'),
 				blind_plug_wan: g.blind_plug_wan != '0',
 				oem_direct_pair: g.oem_direct_pair != '0',
+				fttr_cascade: g.fttr_cascade == '1',
 				wps_gate_1905: g.wps_gate_1905 != '0',
 				ssid: ssid_base,
 				key: key_val,
@@ -2465,7 +2586,9 @@ const methods = {
 				mesh_id: g.mesh_id || 'ZMesh-11S-BACKHAUL',
 				mesh_key: g.mesh_key || '',
 				mesh_rssi_threshold: +(g.mesh_rssi_threshold || -78),
+				fast_roam_offload: opt_bool(g, 'fast_roam_offload', 'woe_offload', true),
 				woe_offload: opt_bool(g, 'fast_roam_offload', 'woe_offload', true),
+				woe: woe_status(),
 				market_sign: g.market_sign || '8000',
 				mesh_v2: g.mesh_v2 == '1',
 				acl_mode: (g.acl_mode in [ 'deny', 'allow' ]) ? g.acl_mode : 'disabled',
@@ -2732,16 +2855,29 @@ const methods = {
 
 			const uci = cursor();
 			uci.load('zmesh');
+			const was_en = (uci.get('zmesh', 'global', 'enabled') == '1');
 			if (!uci.get('zmesh', 'global'))
 				uci.set('zmesh', 'global', 'zmesh');
 
 			uci.set('zmesh', 'global', 'enabled', want_en ? '1' : '0');
+			if (want_en && (!was_en || role == 'agent'))
+				clear_user_disabled(uci);
+			/*
+			 * Mesh switched off on an agent: enabled=0 role=agent alone is
+			 * an agent waiting for its controller, which zmesh-agent does
+			 * not yield on, so record that the user switched it off.
+			 * Switching Mesh on again or rejoin lifts it.
+			 */
+			if (was_en && !want_en && role == 'agent')
+				uci.set('zmesh', 'global', 'user_disabled', '1');
 			uci.set('zmesh', 'global', 'arch_mode', arch);
 			uci.set('zmesh', 'global', 'role', role);
 			if (p.blind_plug_wan != null)
 				uci.set('zmesh', 'global', 'blind_plug_wan', p.blind_plug_wan ? '1' : '0');
 			if (p.oem_direct_pair != null)
 				uci.set('zmesh', 'global', 'oem_direct_pair', p.oem_direct_pair ? '1' : '0');
+			if (p.fttr_cascade != null)
+				uci.set('zmesh', 'global', 'fttr_cascade', p.fttr_cascade ? '1' : '0');
 
 			if (want_en && role != 'agent') {
 				uci.set('zmesh', 'global', 'onboard_state', 'standalone');
@@ -3154,7 +3290,8 @@ const methods = {
 			const r11v = (p.ieee80211v != null) ? !!p.ieee80211v : ((p.roam_11v != null) ? !!p.roam_11v : true);
 			const bsteer_val = (p.band_steer != null) ? p.band_steer : p.band_steering;
 			const rauto_val = (p.roam_auto_steer != null) ? !!p.roam_auto_steer : (uci.get('zmesh', 'global', 'roam_auto_steer') != '0');
-			const woe_val = (p.woe_offload != null) ? !!p.woe_offload : ((p.fast_roam_offload != null) ? !!p.fast_roam_offload : true);
+			const fro_set = (p.fast_roam_offload != null || p.woe_offload != null);
+			const fro_val = (p.fast_roam_offload != null) ? !!p.fast_roam_offload : (p.woe_offload != null ? !!p.woe_offload : true);
 
 			uci.set('zmesh', 'global', 'roam_11r', r11r_mode);
 			uci.delete('zmesh', 'global', 'ieee80211r');
@@ -3181,8 +3318,11 @@ const methods = {
 			if (length(mkey) >= 8)
 				uci.set('zmesh', 'global', 'mesh_key', mkey);
 			uci.set('zmesh', 'global', 'mesh_rssi_threshold', '' + int(mrssi));
-			uci.set('zmesh', 'global', 'fast_roam_offload', woe_val ? '1' : '0');
-			uci.delete('zmesh', 'global', 'woe_offload');
+			if (fro_set) {
+				uci.set('zmesh', 'global', 'fast_roam_offload', fro_val ? '1' : '0');
+				uci.delete('zmesh', 'global', 'woe_offload');
+			}
+			const woe_st = (p.woe_hw_offload != null) ? woe_apply(!!p.woe_hw_offload) : woe_status();
 			uci.set('zmesh', 'global', 'market_sign', msign);
 			uci.set('zmesh', 'global', 'mesh_v2', p.mesh_v2 ? '1' : '0');
 			if (p.wps_gate_1905 != null)
@@ -3215,11 +3355,11 @@ const methods = {
 			uci.commit('zmesh');
 			const is_en = (uci.get('zmesh', 'global', 'enabled') == '1');
 			if (getenv('ZMESH_DRY_RUN') == '1')
-				return { ok: true, enabled: is_en, service_running: false, roam_11r: r11r_mode };
+				return { ok: true, enabled: is_en, service_running: false, roam_11r: r11r_mode, woe: woe_st, woe_reboot_required: !!woe_st.reboot_required };
 			if (is_en)
 				sync_local_wifi(true);
 			const running = is_en ? ensure_zmeshd(true, false, null) : false;
-			return { ok: true, enabled: is_en, service_running: running, roam_11r: r11r_mode };
+			return { ok: true, enabled: is_en, service_running: running, roam_11r: r11r_mode, woe: woe_st, woe_reboot_required: !!woe_st.reboot_required };
 		}
 	},
 
@@ -3228,12 +3368,15 @@ const methods = {
 		call: function(req) {
 			const p = (type(req.args?.payload) == 'object') ? req.args.payload : {};
 			const cmd = '' + (p.cmd ?? '');
-			if (!mesh_cfg_enabled())
-				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
-
 			const uci = cursor();
 			uci.load('zmesh');
 			const g = uci.get_all('zmesh', 'global') || {};
+			const target_pre = lc(trim('' + (p.node_id || p.target || p.al_mac || '')));
+			const local_fttr_unbind = (cmd == 'leave_cluster' || cmd == 'unbind') &&
+				length(target_pre) == 0 && is_fttr_slave_local(uci);
+			if (!mesh_cfg_enabled() && !local_fttr_unbind)
+				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
+
 			const st_d = call_ctl([ 'dashboard' ]);
 			const local_id = get_local_controller_id(g, st_d.ok ? st_d.result : null);
 
@@ -3289,6 +3432,13 @@ const methods = {
 					if (!r.ok)
 						return { ok: false, error: r.error || '远端节点解绑失败' };
 					return { ok: true, result: r.result };
+				}
+				if (is_fttr_slave_local(uci) && access('/usr/sbin/zmesh-agent')) {
+					const br = g.bridge || 'br-lan';
+					const rc = system(`/usr/sbin/zmesh-agent --bridge ${shell_quote(br)} --fttr-unbind >/dev/null 2>&1`);
+					if (rc != 0)
+						return { ok: false, error: 'FTTR 从光猫解绑失败' };
+					return { ok: true, fttr_unbound: true, user_disabled: true };
 				}
 				if (!uci.get('zmesh', 'global'))
 					uci.set('zmesh', 'global', 'zmesh');
@@ -3911,6 +4061,15 @@ const methods = {
 				progress: 2,
 				message: '已开始向 TP-Link 节点推送固件'
 			};
+		}
+	},
+
+	rejoin: {
+		call: function() {
+			clear_user_disabled(null);
+			if (getenv('ZMESH_DRY_RUN') != '1' && access('/etc/init.d/zmesh-agent'))
+				system('/etc/init.d/zmesh-agent restart >/dev/null 2>&1 || true');
+			return { ok: true, user_disabled: false };
 		}
 	}
 };

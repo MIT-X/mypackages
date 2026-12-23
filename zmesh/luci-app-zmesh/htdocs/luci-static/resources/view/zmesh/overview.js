@@ -450,16 +450,19 @@ return view.extend({
 				);
 			}
 		}, _('Delete Node')) : '';
-		blocks.push(E('div', { 'class': 'button-row', 'style': 'margin-top:14px;display:flex;justify-content:flex-end;align-items:center;gap:8px;flex-wrap:wrap;' }, [
+		var footerRow = E('div', { 'class': 'button-row', 'style': 'margin-top:14px;display:flex;justify-content:flex-end;align-items:center;gap:8px;flex-wrap:wrap;' }, [
 			E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-neutral zmesh-btn', 'click': ui.hideModal }, _('Off')),
 			isTpStockRe ? E('span', { 'class': 'zmesh-pill muted', 'title': _('Stock firmware on this model disables its standalone Web UI once joined; settings are managed by the controller') }, _('Standalone Web UI Unavailable')) : '',
 			nodeUrl ? E('a', { 'class': 'btn zmesh-btn', 'href': nodeUrl, 'target': '_blank', 'rel': 'noopener' }, [ _('Open Node Web UI (') + node.ip + ')' ]) : '',
 			delBtn
-		]));
+		]);
 
 		ui.showModal((_('Node Details —') + ' ') + (node.alias || node.hostname || node.node_id), [
-			E('div', { 'class': 'zmesh-modal' }, blocks)
-		], 'cbi-modal');
+			E('div', { 'class': 'zmesh-modal' }, [
+				E('div', { 'class': 'zmesh-node-detail-scroll' }, blocks),
+				footerRow
+			])
+		], 'cbi-modal', 'zmesh-node-detail-modal');
 	},
 
 	triggerWpsPair: function(container, preferRole) {
@@ -722,10 +725,49 @@ return view.extend({
 		var d = data || {};
 		var caps = d.wpad_caps || {};
 		var isEnabled = !!d.enabled;
+		var isFttrSlave = !!d.fttr_slave;
+		var isFttrDisabled = !!d.fttr_user_disabled;
 		var isAgent = (isEnabled && d.role === 'agent');
 		var isUncfg = false;
 		var pairRem = isEnabled ? Number(d.pair_remaining || 0) : 0;
 		self.pairRemainLocal = pairRem;
+
+		function unbindClick() {
+			api.confirmModal(
+				_('Unbind & Restore Standalone Router'),
+				_('Confirm unbinding from the current Mesh cluster and restoring the standalone 192.168.1.1 router and DHCP configuration?'),
+				_('Confirm Unbind'),
+				function() {
+					self.busy = true;
+					return api.meshAction({ cmd: 'unbind' }).then(function(r) {
+						self.busy = false;
+						if (r && r.ok === false)
+							return r;
+						ui.addTimeLimitedNotification(null, E('p', {}, _('Unbind initiated; device is reverting to standalone router IP (default 192.168.1.1)')), 4000, 'notice');
+						self.refresh(container);
+						return r;
+					}).catch(function(err) {
+						self.busy = false;
+						throw err;
+					});
+				}
+			);
+		}
+
+		function rejoinClick() {
+			self.busy = true;
+			api.rejoin().then(function(r) {
+				self.busy = false;
+				if (r && r.ok === false) {
+					ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || '') ]), 4000, 'danger');
+					return;
+				}
+				ui.addTimeLimitedNotification(null, E('p', {}, _('FTTR automatic adoption re-enabled; zmesh-agent will re-probe the upstream OLT')), 4000, 'notice');
+				self.refresh(container);
+			}).catch(function() {
+				self.busy = false;
+			});
+		}
 
 		var ctrlUrl = isAgent ? api.formatControllerUrl(d.controller_ip) : '';
 		var nodes = Array.isArray(d.nodes) ? d.nodes : [];
@@ -740,7 +782,17 @@ return view.extend({
 		var sumWired = Number(csum.wired || 0);
 
 		return E('div', { 'class': 'zmesh-root' }, [
-			!isEnabled ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+			isFttrSlave ? E('div', { 'class': 'zmesh-banner' }, [
+				E('span', {}, _('This device is adopted as an FTTR Sub-ONT Mesh Agent (zmeshd controller stopped to yield to the upstream Master OLT). Click the button on the right to unbind and restore standalone router mode.')),
+				E('button', { 'type': 'button', 'class': 'zmesh-btn zmesh-btn-danger', 'click': unbindClick }, _('Unbind & Restore Standalone Router'))
+			]) : '',
+
+			(!isFttrSlave && isFttrDisabled) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+				E('span', {}, _('FTTR automatic adoption is paused after a manual unbind or after Mesh was switched off here. Re-enable it to allow this device to rejoin an upstream ZWRT FTTR Master.')),
+				E('button', { 'type': 'button', 'class': 'zmesh-btn zmesh-btn-primary', 'click': rejoinClick }, _('Re-enable FTTR Auto-Adoption'))
+			]) : '',
+
+			(!isEnabled && !isFttrSlave) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
 				E('span', {}, _('Mesh is currently disabled (background daemon stopped, using no system resources). To enable Mesh networking and wireless sync, go to Quick Setup, check “Enable Mesh”, and save.')),
 				E('a', { 'class': 'zmesh-btn zmesh-btn-primary', 'href': L.url('admin/network/zmesh/quick') }, _('Go to Enable Mesh'))
 			]) : '',
@@ -787,27 +839,7 @@ return view.extend({
 					(isAgent && d.enabled) ? E('button', {
 						'type': 'button',
 						'class': 'zmesh-btn zmesh-btn-danger',
-						'click': function() {
-							api.confirmModal(
-								_('Unbind & Restore Standalone Router'),
-								_('Confirm unbinding from the current Mesh cluster and restoring the standalone 192.168.1.1 router and DHCP configuration?'),
-								_('Confirm Unbind'),
-								function() {
-									self.busy = true;
-									return api.meshAction({ cmd: 'unbind' }).then(function(r) {
-										self.busy = false;
-										if (r && r.ok === false)
-											return r;
-										ui.addTimeLimitedNotification(null, E('p', {}, _('Unbind initiated; device is reverting to standalone router IP (default 192.168.1.1)')), 4000, 'notice');
-										self.refresh(container);
-										return r;
-									}).catch(function(err) {
-										self.busy = false;
-										throw err;
-									});
-								}
-							);
-						}
+						'click': unbindClick
 					}, _('Unbind & Restore Standalone Router')) : '',
 					ctrlUrl ? E('a', { 'class': 'zmesh-btn', 'href': ctrlUrl }, _('Open Controller Web UI')) : ''
 				])

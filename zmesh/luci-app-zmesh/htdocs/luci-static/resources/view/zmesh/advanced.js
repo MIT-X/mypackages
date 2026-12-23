@@ -89,6 +89,12 @@ return view.extend({
 		var marketSignIn = E('input', { 'class': 'zmesh-input', 'value': cfg.market_sign || '8000', 'maxlength': '16', 'disabled': disAttr });
 		var meshV2Chk = E('input', { 'type': 'checkbox', 'checked': cfg.mesh_v2 ? 'checked' : null, 'disabled': disAttr });
 		var wpsGateChk = E('input', { 'type': 'checkbox', 'checked': cfg.wps_gate_1905 !== false ? 'checked' : null, 'disabled': disAttr });
+		var woeInfo = (cfg.woe && typeof cfg.woe === 'object') ? cfg.woe : { supported: false };
+		var woeChk = E('input', {
+			'type': 'checkbox',
+			'checked': woeInfo.configured !== false ? 'checked' : null,
+			'disabled': (disAttr || !woeInfo.supported) ? 'disabled' : null
+		});
 
 		var timerState = (Array.isArray(cfg.timers) ? cfg.timers : []).map(function(t) {
 			var sc = ([ 'all', 'guest', 'led', 'reboot' ].indexOf(t.scope) >= 0) ? t.scope : 'all';
@@ -326,7 +332,7 @@ return view.extend({
 					mesh_id: meshIdIn.value,
 					mesh_key: meshKeyIn.value,
 					mesh_rssi_threshold: Number(meshRssiIn.value),
-					woe_offload: true,
+					woe_hw_offload: woeInfo.supported ? woeChk.checked : undefined,
 					market_sign: marketSignIn.value,
 					mesh_v2: meshV2Chk.checked,
 					wps_gate_1905: wpsGateChk.checked,
@@ -337,6 +343,8 @@ return view.extend({
 					saveAdvBtn.removeAttribute('disabled');
 					if (r && r.ok === false)
 						ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || '') ]), 4000, 'danger');
+					else if (r && r.woe_reboot_required)
+						ui.addTimeLimitedNotification(null, E('p', {}, _('Settings saved. Reboot required for mt7915e WOE offload change to take effect.')), 5000, 'notice');
 					else if (r && r.enabled === false)
 						ui.addTimeLimitedNotification(null, E('p', {}, _('Advanced settings saved (Mesh is disabled; will take effect once enabled)')), 3000, 'notice');
 					else
@@ -512,6 +520,15 @@ return view.extend({
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Mesh ID')), meshIdIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Key')), meshKeyIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Min Join RSSI')), meshRssiIn ]),
+					woeInfo.supported ? E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, _('Wi-Fi Hardware WOE Offload (mt7915e)')),
+						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+							woeChk,
+							(' ' + (woeInfo.reboot_required ?
+								_('NPU zero-CPU Wi-Fi offload (pending reboot to apply change)') :
+								_('Enable mt7915e NPU zero-CPU Wi-Fi offload (changes take effect after reboot)')))
+						])
+					]) : '',
 					E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, _('New Device Pairing Window Gate')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [

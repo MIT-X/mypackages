@@ -268,6 +268,12 @@ var callMeshAction = rpc.declare({
 	expect: { '': {} }
 });
 
+var callRejoin = rpc.declare({
+	object: 'luci.zmesh',
+	method: 'rejoin',
+	expect: { '': {} }
+});
+
 var callClientAction = rpc.declare({
 	object: 'luci.zmesh',
 	method: 'client_action',
@@ -294,7 +300,7 @@ function ensureCss() {
 	var link = document.createElement('link');
 	link.id = CSS_ID;
 	link.rel = 'stylesheet';
-	link.href = L.resource('zmesh/zmesh.css') + '?v=1.0.0-r3';
+	link.href = L.resource('zmesh/zmesh.css') + '?v=1.0.0-r5';
 	document.head.appendChild(link);
 }
 
@@ -1447,6 +1453,7 @@ return baseclass.extend({
 	saveNodeOverride: callSaveNodeOverride,
 	saveAdvanced: callSaveAdvanced,
 	meshAction: callMeshAction,
+	rejoin: callRejoin,
 	clientAction: callClientAction,
 	nodeUpgrade: callNodeUpgrade,
 	upgradeStatus: callUpgradeStatus,
