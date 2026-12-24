@@ -187,6 +187,12 @@ test: bins plugins
 		tests/test_zte_fronthaul.c $(EXPORT_FLAG) $(DL_LIBS) \
 		-o $(BUILD_DIR)/tests/test_zte_fronthaul
 	$(BUILD_DIR)/tests/test_zte_fronthaul
+	$(CC) $(CFLAGS) $(SAN_FLAGS) $(BUILTIN_FLAGS) \
+		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
+		src/daemon/zmeshd_net.c src/daemon/zmeshd_datapath.c src/daemon/zmeshd_local_hapd.c src/daemon/zmeshd_roam.c \
+		tests/test_renew.c $(EXPORT_FLAG) $(DL_LIBS) \
+		-o $(BUILD_DIR)/tests/test_renew
+	$(BUILD_DIR)/tests/test_renew
 
 
 cross-aarch64:

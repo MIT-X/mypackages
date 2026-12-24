@@ -190,6 +190,9 @@ seed_enroll_file() {
 	local efile="${state_dir}/enrolled"
 	local tmp="${efile}.seed.$$"
 
+	# ${tmp}.in below goes into it already
+	mkdir -p "$state_dir"
+	chmod 700 "$state_dir" 2>/dev/null || true
 	(
 		config_load zmesh 2>/dev/null || exit 0
 		_z_node() { local _a; config_get _a "$1" al_mac ''; [ -n "$_a" ] && printf '%s\n' "$_a"; }
@@ -203,8 +206,6 @@ seed_enroll_file() {
 		) >> "${tmp}.in" 2>/dev/null || true
 	fi
 	[ -s "${tmp}.in" ] || { rm -f "${tmp}.in"; return 0; }
-	mkdir -p "$state_dir"
-	chmod 700 "$state_dir" 2>/dev/null || true
 	(
 		umask 077
 		{
@@ -217,8 +218,12 @@ seed_enroll_file() {
 	rm -f "${tmp}.in"
 }
 
+# Give the local Wi-Fi back once: sync-local-wifi --restore removes all its
+# marks (zmesh_orig_*, the guest and IoT sections), and without them there is
+# nothing to restore on the reloads that follow while Mesh is off.
 restore_local_wifi_if_disabled() {
 	local en slave rl
+	grep -qE 'zmesh_(orig|guest|iot)_' /etc/config/wireless 2>/dev/null || return 0
 	en="$(uci -q get zmesh.global.enabled 2>/dev/null || echo 1)"
 	slave="$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)"
 	rl="$(uci -q get zmesh.global.role 2>/dev/null || echo controller)"
@@ -293,7 +298,15 @@ reload_service() {
 	config_load zmesh
 	config_get_bool enabled global enabled 1
 	if [ "$enabled" -ne 1 ]; then
-		stop
+		if enabled; then
+			# Runs no instance now, but unlike stop it keeps the service
+			# and its reload triggers registered so Mesh switched on
+			# through uci starts zmeshd again. With the init script
+			# disabled the service stays out of procd.
+			start
+		else
+			stop
+		fi
 		return 0
 	fi
 	config_get role global role 'controller'

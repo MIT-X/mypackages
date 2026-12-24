@@ -170,6 +170,32 @@ struct zmesh_mod_host_api {
 	bool (*peer_admitted)(void *host_ctx, const uint8_t src_mac[6]);
 };
 
+/*
+ * Fronthaul a module pushes to a node radio of band (0=2.4G, 1=5G, 2=6G;
+ * 6G follows 5G). Any out pointer may be NULL.
+ */
+static inline void zmesh_host_band_cred(const struct zmesh_mod_host_api *host,
+					uint8_t band, const char **ssid,
+					const char **passphrase, uint8_t *akm_mask)
+{
+	bool hi = (host && host->split_band && band >= 1U &&
+		   host->ssid_5g[0] != '\0');
+
+	if (ssid)
+		*ssid = !host ? "" : (hi ? host->ssid_5g : host->ssid);
+	/* An empty 5G passphrase or zero 5G AKM takes the 2.4G one (as #386) */
+	if (passphrase)
+		*passphrase = !host ? "" :
+			      ((hi && host->passphrase_5g[0]) ? host->passphrase_5g : host->passphrase);
+	if (akm_mask)
+		*akm_mask = !host ? 0U :
+			    ((hi && host->akm_mask_5g != 0U) ? host->akm_mask_5g : host->akm_mask);
+	/* An open 5G never inherits the 2.4G passphrase (as #386) */
+	if (passphrase && hi &&
+	    ((host->akm_mask_5g != 0U ? host->akm_mask_5g : host->akm_mask) & 0x04U) != 0U)
+		*passphrase = "";
+}
+
 struct zmesh_proto_ops {
 	/*
 	 * Return match score [0..100]; 0 means this module does not handle the frame.

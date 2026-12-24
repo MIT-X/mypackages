@@ -50,8 +50,13 @@
 
 #define TP_CAPS_BASE \
 	(ZMESH_CAP_UPGRADE | ZMESH_CAP_STEER | ZMESH_CAP_KICK)
+/* ZMESH_CAP_REBOOT is deliberately not advertised: a TPDS reboot makes
+ * the TL-7DR6430 drop out of its agent/bridge state (it comes back as a
+ * standalone router with its own 192.168.1.0/24 DHCP) and it must be
+ * factory-reset and re-paired.  Do not offer that action until the agent
+ * state is durable across a node reboot. */
 #define TP_CAPS_READY \
-	(ZMESH_CAP_LED | ZMESH_CAP_REBOOT | ZMESH_CAP_RADIO_OVERRIDE | \
+	(ZMESH_CAP_LED | ZMESH_CAP_RADIO_OVERRIDE | \
 	 ZMESH_CAP_UPGRADE | ZMESH_CAP_STEER | ZMESH_CAP_KICK | ZMESH_CAP_PORTS)
 
 static const uint8_t TPDS_OUI[3] = { 0x00U, 0x0AU, 0xEBU };
@@ -454,6 +459,117 @@ static struct tp_peer_ctx *tp_find_or_alloc_peer(const uint8_t al_mac[6],
 		memcpy(p->src_mac, al_mac, 6U);
 	p->last_seen_ms = now_ms;
 	return p;
+}
+
+/*
+ * Sub 0x68 carries the CAP's AL MAC. A TP-Link RE puts its controller's AL
+ * there; a CAP (or any zmeshd, which emits the same CAP tail) puts its own.
+ * A sender whose 0x68 equals its own AL / source MAC is a controller, never
+ * an RE to adopt. zte-meshd made the same split with is_zwrt.
+ */
+static bool tp_sub68_is_self(const uint8_t *v, size_t l,
+			     const uint8_t al_mac[6], const uint8_t src_mac[6])
+{
+	if (!v || l < 12U || memcmp(v, TPDS_OUI, 3U) != 0 || v[3] != 0x68U ||
+	    tp_rd_be16(v + 4U) < 6U)
+		return false;
+	return (al_mac && memcmp(v + 6U, al_mac, 6U) == 0) ||
+	       (src_mac && memcmp(v + 6U, src_mac, 6U) == 0);
+}
+
+static bool tp_index_is_cap_announce(const struct zmesh_tlv_index *tlvs,
+				     const uint8_t src_mac[6])
+{
+	const struct zmesh_tlv_span *al;
+	const uint8_t *al_mac = src_mac;
+	uint16_t i;
+
+	if (!tlvs)
+		return false;
+	al = zmesh_tlv_find(tlvs, ZMESH_TLV_AL_MAC);
+	if (al && al->len >= 6U)
+		al_mac = al->val;
+	for (i = 0U; i < tlvs->count; ++i) {
+		const struct zmesh_tlv_span *t = &tlvs->items[i];
+
+		if (t->type == ZMESH_TLV_VENDOR_SPECIFIC &&
+		    tp_sub68_is_self(t->val, t->len, al_mac, src_mac))
+			return true;
+	}
+	return false;
+}
+
+static void tp_drop_peer(const uint8_t al_mac[6], const uint8_t src_mac[6])
+{
+	struct tp_peer_ctx *p;
+
+	while ((p = tp_find_peer(al_mac, src_mac)) != NULL)
+		memset(p, 0, sizeof(*p));
+}
+
+/*
+ * MACs that announced themselves as CAP recently. Such a sender also sends
+ * frames that carry no 0x68 (e.g. an older zmeshd's encrypted sub 0x59
+ * bh_info_inform, which we cannot decrypt), so every adoption point has to
+ * remember it, not only the frame that showed 0x68.
+ */
+#define TP_CAP_SEEN_TTL_MS 120000ULL
+
+struct tp_cap_seen {
+	bool     used;
+	uint8_t  mac[6];
+	uint64_t seen_ms;
+};
+
+static struct tp_cap_seen g_tp_caps[ZMESH_MAX_NODES];
+
+static void tp_cap_mark(const uint8_t mac[6], uint64_t now_ms)
+{
+	size_t i, slot = ZMESH_MAX_NODES, oldest = 0U;
+
+	if (!mac || zmesh_mac_is_zero(mac))
+		return;
+	for (i = 0U; i < ZMESH_MAX_NODES; ++i) {
+		if (g_tp_caps[i].used && memcmp(g_tp_caps[i].mac, mac, 6U) == 0) {
+			g_tp_caps[i].seen_ms = now_ms;
+			return;
+		}
+		if (!g_tp_caps[i].used && slot == ZMESH_MAX_NODES)
+			slot = i;
+		if (g_tp_caps[i].seen_ms < g_tp_caps[oldest].seen_ms)
+			oldest = i;
+	}
+	if (slot == ZMESH_MAX_NODES)
+		slot = oldest;
+	g_tp_caps[slot].used = true;
+	memcpy(g_tp_caps[slot].mac, mac, 6U);
+	g_tp_caps[slot].seen_ms = now_ms;
+}
+
+static bool tp_cap_known(const uint8_t mac[6], uint64_t now_ms)
+{
+	size_t i;
+
+	if (!mac || zmesh_mac_is_zero(mac))
+		return false;
+	for (i = 0U; i < ZMESH_MAX_NODES; ++i) {
+		if (!g_tp_caps[i].used || memcmp(g_tp_caps[i].mac, mac, 6U) != 0)
+			continue;
+		return now_ms < g_tp_caps[i].seen_ms ||
+		       now_ms - g_tp_caps[i].seen_ms <= TP_CAP_SEEN_TTL_MS;
+	}
+	return false;
+}
+
+static void tp_cap_forget(const uint8_t mac[6])
+{
+	size_t i;
+
+	if (!mac || zmesh_mac_is_zero(mac))
+		return;
+	for (i = 0U; i < ZMESH_MAX_NODES; ++i)
+		if (g_tp_caps[i].used && memcmp(g_tp_caps[i].mac, mac, 6U) == 0)
+			memset(&g_tp_caps[i], 0, sizeof(g_tp_caps[i]));
 }
 
 static struct zmesh_node_ir *tp_sync_node_ir(const struct zmesh_mod_host_api *host,
@@ -3947,6 +4063,10 @@ static int tplink_match(const struct zmesh_rx_frame *rx)
 {
 	if (!rx || rx->ethertype != ZMESH_ETH_P_1905)
 		return 0;
+	/* Another controller's CAP announce (e.g. a peer zmeshd), not an RE */
+	if (tp_index_is_cap_announce(rx->tlvs, rx->src_mac) ||
+	    tp_cap_known(rx->src_mac, zmesh_mono_ms()))
+		return 0;
 	if (rx->tlvs && zmesh_tlv_find_vendor(rx->tlvs, TPDS_OUI))
 		return 95;
 	if (rx->has_oui && memcmp(rx->oui, TPDS_OUI, 3U) == 0)
@@ -4058,6 +4178,393 @@ static zmesh_err_t tplink_lower_intent(const struct zmesh_node_ir *target,
 
 /* FG-ZRM-07: Plaintext 0x8014 lower_roam is disabled on TP-Link TPDS; steering uses encrypted 0x4A via exec_action. */
 
+static void tp_send_topo_response(const struct zmesh_mod_host_api *host,
+				  const struct tp_peer_ctx *peer,
+				  const uint8_t src_mac[6], uint16_t mid,
+				  bool encrypted)
+{
+	uint8_t dev_info[16], nbr[6 + 7 * 8], op_bss[128], rtlvs[512];
+	uint8_t sup_svc[2] = { 0x01U, ZMESH_MAP_SVC_CONTROLLER };
+	uint8_t b_one = 0x01U;
+	const uint8_t *peer_al = (peer && !zmesh_mac_is_zero(peer->al_mac))
+				 ? peer->al_mac : src_mac;
+	size_t roff = 0U, noff = 6U, boff = 0U, i;
+	uint8_t r;
+
+	if (!host || !src_mac)
+		return;
+
+	/* TLV 0x03 Device Information: CAP AL MAC + 1 Gigabit Ethernet interface */
+	memcpy(dev_info, host->local_al_mac, 6U);
+	dev_info[6] = 0x01U;
+	memcpy(dev_info + 7U, host->local_al_mac, 6U);
+	dev_info[13] = 0x00U;
+	dev_info[14] = 0x01U; /* IEEE 802.3ab */
+	dev_info[15] = 0x00U;
+
+	/* TLV 0x07 1905.1 Neighbor Device: requesting RE + other active TP peers */
+	memcpy(nbr, host->local_al_mac, 6U);
+	memcpy(nbr + noff, peer_al, 6U);
+	nbr[noff + 6U] = 0x00U;
+	noff += 7U;
+	for (i = 0U; i < ZMESH_MAX_NODES && noff + 7U <= sizeof(nbr); ++i) {
+		const struct tp_peer_ctx *p = &g_tp_peers[i];
+		const uint8_t *pal;
+		if (!p->used)
+			continue;
+		pal = zmesh_mac_is_zero(p->al_mac) ? p->src_mac : p->al_mac;
+		if (memcmp(pal, peer_al, 6U) == 0)
+			continue;
+		memcpy(nbr + noff, pal, 6U);
+		nbr[noff + 6U] = 0x00U;
+		noff += 7U;
+	}
+
+	/*
+	 * TLV 0x83 AP Operational BSS: match zte-meshd 1d8003e6f5d.
+	 * When CAP has no local Wi-Fi radios, advertise 2 synthetic radios with
+	 * nbss=0 (136B total) so RE does not storm AP Metrics Queries (0x800B)
+	 * against phantom BSSIDs.
+	 */
+	{
+		const struct zmesh_node_ir *local =
+			host->find_node ? host->find_node(host->host_ctx, host->local_al_mac) : NULL;
+		if (local && local->radio_count > 0U) {
+			uint8_t nr = local->radio_count > ZMESH_MAX_RADIOS
+				     ? ZMESH_MAX_RADIOS : local->radio_count;
+			op_bss[boff++] = nr;
+			for (r = 0U; r < nr; ++r) {
+				const struct zmesh_radio_ir *lr = &local->radios[r];
+				bool has_bss = !zmesh_mac_is_zero(lr->bssid);
+				const char *ssid = (lr->band == 1U && host->split_band &&
+						    host->ssid_5g[0] != '\0')
+						   ? host->ssid_5g
+						   : (host->ssid[0] != '\0' ? host->ssid : "ZWRT");
+				size_t slen = strlen(ssid);
+				if (slen > 32U)
+					slen = 32U;
+				if (boff + 7U + (has_bss ? (7U + slen) : 0U) > sizeof(op_bss))
+					break;
+				memcpy(op_bss + boff,
+				       zmesh_mac_is_zero(lr->ruid) ? host->local_al_mac : lr->ruid, 6U);
+				boff += 6U;
+				if (has_bss) {
+					op_bss[boff++] = 1U;
+					memcpy(op_bss + boff, lr->bssid, 6U);
+					boff += 6U;
+					op_bss[boff++] = (uint8_t)slen;
+					memcpy(op_bss + boff, ssid, slen);
+					boff += slen;
+				} else {
+					op_bss[boff++] = 0U;
+				}
+			}
+		} else {
+			op_bss[boff++] = 2U;
+			for (r = 0U; r < 2U; ++r) {
+				uint8_t ruid[6];
+				memcpy(ruid, host->local_al_mac, 6U);
+				ruid[5] = (uint8_t)(ruid[5] + r);
+				if (boff + 7U > sizeof(op_bss))
+					break;
+				memcpy(op_bss + boff, ruid, 6U);
+				boff += 6U;
+				op_bss[boff++] = 0U;
+			}
+		}
+	}
+
+	if (!tp_tlv_put_vendor_sub(rtlvs, sizeof(rtlvs), &roff, 0x92U, &b_one, 1U) ||
+	    !tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, ZMESH_TLV_DEVICE_INFO,
+			dev_info, sizeof(dev_info)) ||
+	    !tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, ZMESH_TLV_1905_NEIGHBOR,
+			nbr, (uint16_t)noff) ||
+	    !tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, ZMESH_TLV_SUPPORTED_SERVICE,
+			sup_svc, sizeof(sup_svc)) ||
+	    !tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, ZMESH_TLV_AP_OPER_BSS,
+			op_bss, (uint16_t)boff) ||
+	    !tp_tlv_put_common_tail(host, rtlvs, sizeof(rtlvs), &roff))
+		return;
+
+	if (encrypted || (peer && peer->pw_ready)) {
+		(void)tp_send_encrypted_cmdu(host, src_mac, ZMESH_CMDU_TOPO_RESPONSE,
+					     mid, false, 0x00U, rtlvs, roff);
+	} else {
+		(void)tp_send_cmdu(host, src_mac, ZMESH_CMDU_TOPO_RESPONSE,
+				   mid, ZMESH_1905_FLAG_LAST_FRAG, rtlvs, roff);
+	}
+}
+
+static bool tp_put_eth_link_metrics(const struct zmesh_mod_host_api *host,
+				    const uint8_t nbr_al[6],
+				    const uint8_t nbr_if[6],
+				    bool want_tx, bool want_rx,
+				    uint8_t *rtlvs, size_t rcap, size_t *roff)
+{
+	if (want_tx) {
+		uint8_t txm[41];
+		memcpy(txm, host->local_al_mac, 6U);
+		memcpy(txm + 6U, nbr_al, 6U);
+		memcpy(txm + 12U, host->local_al_mac, 6U);
+		memcpy(txm + 18U, nbr_if, 6U);
+		txm[24] = 0x00U;
+		txm[25] = 0x01U; /* IEEE 802.3ab */
+		txm[26] = 0x00U; /* no legacy 802.1 bridge */
+		tp_wr_be32(txm + 27U, 0U);
+		tp_wr_be32(txm + 31U, 1000U);
+		tp_wr_be16(txm + 35U, 1000U); /* 1000 Mbps capacity */
+		tp_wr_be16(txm + 37U, 100U);  /* 100% link availability */
+		tp_wr_be16(txm + 39U, 1000U); /* 1000 Mbps PHY rate */
+		if (!tp_tlv_put(rtlvs, rcap, roff, ZMESH_TLV_TX_LINK_METRIC,
+				txm, sizeof(txm)))
+			return false;
+	}
+	if (want_rx) {
+		uint8_t rxm[35];
+		memcpy(rxm, host->local_al_mac, 6U);
+		memcpy(rxm + 6U, nbr_al, 6U);
+		memcpy(rxm + 12U, host->local_al_mac, 6U);
+		memcpy(rxm + 18U, nbr_if, 6U);
+		rxm[24] = 0x00U;
+		rxm[25] = 0x01U; /* IEEE 802.3ab */
+		tp_wr_be32(rxm + 26U, 0U);
+		tp_wr_be32(rxm + 30U, 1000U);
+		rxm[34] = 0xFFU; /* RSSI N/A for Ethernet per IEEE 1905.1 */
+		if (!tp_tlv_put(rtlvs, rcap, roff, ZMESH_TLV_RX_LINK_METRIC,
+				rxm, sizeof(rxm)))
+			return false;
+	}
+	return true;
+}
+
+static void tp_handle_link_metric_query(const struct zmesh_mod_host_api *host,
+					const struct tp_peer_ctx *peer,
+					const uint8_t src_mac[6], uint16_t mid,
+					const uint8_t *tlv_buf, size_t tlv_len,
+					bool encrypted)
+{
+	uint8_t nbr_spec = 0x00U, req = 0x02U;
+	uint8_t query_mac[6] = { 0 };
+	bool has_query_mac = false;
+	bool want_tx, want_rx;
+	uint8_t rtlvs[512];
+	size_t p = 0U, roff = 0U, i;
+
+	if (!host || !src_mac)
+		return;
+
+	while (tlv_buf && p + 3U <= tlv_len) {
+		uint8_t t = tlv_buf[p];
+		uint16_t l = tp_rd_be16(tlv_buf + p + 1U);
+		const uint8_t *v;
+		if (t == ZMESH_TLV_EOM && l == 0U)
+			break;
+		if (p + 3U + (size_t)l > tlv_len)
+			break;
+		v = tlv_buf + p + 3U;
+		if (t == ZMESH_TLV_LINK_METRIC_QUERY) {
+			if (l >= 8U && v[0] == 0x01U) {
+				nbr_spec = v[0];
+				memcpy(query_mac, v + 1U, 6U);
+				has_query_mac = true;
+				req = v[7];
+			} else if (l >= 2U && v[0] == 0x00U) {
+				nbr_spec = v[0];
+				req = v[1];
+			}
+			break;
+		}
+		p += 3U + (size_t)l;
+	}
+
+	want_tx = (req == 0x00U || req == 0x02U || req > 0x02U);
+	want_rx = (req == 0x01U || req == 0x02U || req > 0x02U);
+
+	if (nbr_spec == 0x01U && has_query_mac) {
+		const struct tp_peer_ctx *target = tp_find_peer(query_mac, query_mac);
+		if (!target && memcmp(query_mac, host->local_al_mac, 6U) == 0)
+			target = peer;
+		if (target) {
+			const uint8_t *nal = zmesh_mac_is_zero(target->al_mac)
+					     ? target->src_mac : target->al_mac;
+			const uint8_t *nif = zmesh_mac_is_zero(target->src_mac)
+					     ? nal : target->src_mac;
+			if (!tp_put_eth_link_metrics(host, nal, nif, want_tx, want_rx,
+						     rtlvs, sizeof(rtlvs) - 64U, &roff))
+				return;
+		} else {
+			uint8_t rc = 0x00U; /* Invalid neighbor */
+			if (!tp_tlv_put(rtlvs, sizeof(rtlvs), &roff,
+					ZMESH_TLV_LINK_METRIC_RESULT, &rc, 1U))
+				return;
+		}
+	} else {
+		const uint8_t *peer_al = (peer && !zmesh_mac_is_zero(peer->al_mac))
+					 ? peer->al_mac : src_mac;
+		const uint8_t *peer_if = (peer && !zmesh_mac_is_zero(peer->src_mac))
+					 ? peer->src_mac : src_mac;
+		if (!tp_put_eth_link_metrics(host, peer_al, peer_if, want_tx, want_rx,
+					     rtlvs, sizeof(rtlvs) - 64U, &roff))
+			return;
+		for (i = 0U; i < ZMESH_MAX_NODES; ++i) {
+			const struct tp_peer_ctx *q = &g_tp_peers[i];
+			const uint8_t *qal, *qif;
+			if (!q->used)
+				continue;
+			qal = zmesh_mac_is_zero(q->al_mac) ? q->src_mac : q->al_mac;
+			if (memcmp(qal, peer_al, 6U) == 0)
+				continue;
+			if (roff + 84U > sizeof(rtlvs) - 64U)
+				break;
+			qif = zmesh_mac_is_zero(q->src_mac) ? qal : q->src_mac;
+			(void)tp_put_eth_link_metrics(host, qal, qif, want_tx, want_rx,
+						      rtlvs, sizeof(rtlvs) - 64U, &roff);
+		}
+	}
+
+	if (!tp_tlv_put_common_tail(host, rtlvs, sizeof(rtlvs), &roff))
+		return;
+	if (encrypted || (peer && peer->pw_ready)) {
+		(void)tp_send_encrypted_cmdu(host, src_mac, ZMESH_CMDU_LINK_METRIC_RESP,
+					     mid, false, 0x00U, rtlvs, roff);
+	} else {
+		(void)tp_send_cmdu(host, src_mac, ZMESH_CMDU_LINK_METRIC_RESP,
+				   mid, ZMESH_1905_FLAG_LAST_FRAG, rtlvs, roff);
+	}
+}
+
+static void tp_send_ap_cap_report(const struct zmesh_mod_host_api *host,
+				  const struct tp_peer_ctx *peer,
+				  const uint8_t src_mac[6], uint16_t mid,
+				  bool encrypted)
+{
+	uint8_t rtlvs[512], scan_cap[32], inv[96];
+	uint8_t ap_cap = 0xC0U;
+	uint8_t prof = ZMESH_MAP_PROFILE_R2;
+	uint8_t p2cap[4] = { 0x00U, 0x00U, 0x00U, 0x02U };
+	size_t roff = 0U, sc_off = 1U, ioff = 0U;
+	uint8_t r;
+	char sn_s[16];
+	const char *sw_s = "ZWRT-3.0.0";
+	const char *ee_s = "OpenWrt-25.12";
+	const char *chip_s = "ZX279133";
+
+	if (!host || !src_mac)
+		return;
+	if (!tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, ZMESH_TLV_AP_CAP, &ap_cap, 1U))
+		return;
+	scan_cap[0] = 2U;
+	for (r = 0U; r < 2U; ++r) {
+		uint8_t ruid[6], bcap[11], ht[7], vht[12], he[17];
+		uint8_t opcls = (r == 0U) ? 81U : 128U;
+		uint8_t mlen = (r == 1U) ? 8U : 4U;
+		uint8_t mi;
+
+		memcpy(ruid, host->local_al_mac, 6U);
+		ruid[5] = (uint8_t)(ruid[5] + r);
+
+		memcpy(bcap, ruid, 6U);
+		bcap[6] = 4U;
+		bcap[7] = 1U;
+		bcap[8] = opcls;
+		bcap[9] = 23U;
+		bcap[10] = 0U;
+		(void)tp_tlv_put(rtlvs, sizeof(rtlvs), &roff,
+				 ZMESH_TLV_AP_RADIO_BASIC_CAPS, bcap, sizeof(bcap));
+
+		memcpy(ht, ruid, 6U);
+		ht[6] = 0x5EU;
+		(void)tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, 0x86U, ht, sizeof(ht));
+
+		if (r == 1U) {
+			memcpy(vht, ruid, 6U);
+			tp_wr_be16(vht + 6U, 0xFFFAU);
+			tp_wr_be16(vht + 8U, 0xFFFAU);
+			vht[10] = 0x53U;
+			vht[11] = 0x90U;
+			(void)tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, 0x87U, vht, sizeof(vht));
+		}
+
+		memcpy(he, ruid, 6U);
+		he[6] = mlen;
+		for (mi = 0U; mi < mlen; mi += 2U)
+			tp_wr_be16(he + 7U + mi, 0xFFFAU);
+		he[7U + mlen] = (r == 1U) ? 0x25U : 0x24U;
+		he[8U + mlen] = (r == 1U) ? 0xD0U : 0x90U;
+		(void)tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, 0x88U,
+				 he, (uint16_t)(9U + mlen));
+
+		if (sc_off + 14U <= sizeof(scan_cap)) {
+			memcpy(scan_cap + sc_off, ruid, 6U);
+			sc_off += 6U;
+			scan_cap[sc_off++] = 0x00U;
+			memset(scan_cap + sc_off, 0, 4U);
+			sc_off += 4U;
+			scan_cap[sc_off++] = 1U;
+			scan_cap[sc_off++] = opcls;
+			scan_cap[sc_off++] = 0U;
+		}
+	}
+	(void)tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, 0xA5U, scan_cap, (uint16_t)sc_off);
+	(void)tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, ZMESH_TLV_MULTIAP_PROFILE, &prof, 1U);
+	(void)tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, 0xB4U, p2cap, sizeof(p2cap));
+
+	(void)snprintf(sn_s, sizeof(sn_s), "%02X%02X%02X%02X%02X%02X",
+		       (unsigned)host->local_al_mac[0], (unsigned)host->local_al_mac[1],
+		       (unsigned)host->local_al_mac[2], (unsigned)host->local_al_mac[3],
+		       (unsigned)host->local_al_mac[4], (unsigned)host->local_al_mac[5]);
+	inv[ioff++] = 12U;
+	memcpy(inv + ioff, sn_s, 12U);
+	ioff += 12U;
+	inv[ioff++] = (uint8_t)strlen(sw_s);
+	memcpy(inv + ioff, sw_s, strlen(sw_s));
+	ioff += strlen(sw_s);
+	inv[ioff++] = (uint8_t)strlen(ee_s);
+	memcpy(inv + ioff, ee_s, strlen(ee_s));
+	ioff += strlen(ee_s);
+	inv[ioff++] = 2U;
+	for (r = 0U; r < 2U && ioff + 7U + strlen(chip_s) <= sizeof(inv); ++r) {
+		memcpy(inv + ioff, host->local_al_mac, 6U);
+		inv[ioff + 5U] = (uint8_t)(inv[ioff + 5U] + r);
+		ioff += 6U;
+		inv[ioff++] = (uint8_t)strlen(chip_s);
+		memcpy(inv + ioff, chip_s, strlen(chip_s));
+		ioff += strlen(chip_s);
+	}
+	(void)tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, 0xD4U, inv, (uint16_t)ioff);
+
+	if (!tp_tlv_put_common_tail(host, rtlvs, sizeof(rtlvs), &roff))
+		return;
+	if (encrypted || (peer && peer->pw_ready)) {
+		(void)tp_send_encrypted_cmdu(host, src_mac, ZMESH_CMDU_AP_CAP_REPORT,
+					     mid, false, 0x00U, rtlvs, roff);
+	} else {
+		(void)tp_send_cmdu(host, src_mac, ZMESH_CMDU_AP_CAP_REPORT,
+				   mid, ZMESH_1905_FLAG_LAST_FRAG, rtlvs, roff);
+	}
+}
+
+static void tp_send_empty_reply(const struct zmesh_mod_host_api *host,
+				const struct tp_peer_ctx *peer,
+				const uint8_t src_mac[6], uint16_t msg_type,
+				uint16_t mid, bool encrypted)
+{
+	uint8_t rtlvs[96];
+	size_t roff = 0U;
+
+	if (!host || !src_mac)
+		return;
+	if (!tp_tlv_put_common_tail(host, rtlvs, sizeof(rtlvs), &roff))
+		return;
+	if (encrypted || (peer && peer->pw_ready)) {
+		(void)tp_send_encrypted_cmdu(host, src_mac, msg_type,
+					     mid, false, 0x00U, rtlvs, roff);
+	} else {
+		(void)tp_send_cmdu(host, src_mac, msg_type,
+				   mid, ZMESH_1905_FLAG_LAST_FRAG, rtlvs, roff);
+	}
+}
+
 static int tp_process_tlvs(const struct zmesh_mod_host_api *host,
 			   const uint8_t src_mac[6], uint16_t msg_type,
 			   uint16_t mid, uint8_t flags,
@@ -4071,6 +4578,8 @@ static int tp_process_tlvs(const struct zmesh_mod_host_api *host,
 	const uint8_t *wsc_ptr = NULL;
 	size_t wsc_len = 0U;
 	const uint8_t *ruid_ptr = NULL;
+	const uint8_t *sub68 = NULL;
+	size_t sub68_len = 0U;
 	uint8_t search_band = ZMESH_1905_BAND_5G;
 	size_t p = 0U;
 	struct tp_peer_ctx *peer;
@@ -4111,12 +4620,45 @@ static int tp_process_tlvs(const struct zmesh_mod_host_api *host,
 			   memcmp(v, TPDS_OUI, 3U) == 0) {
 			/* Note: sub=0x68 carries CAP's AL-MAC, never the RE's AL-MAC */
 			has_tp_oui = true;
+			if (v[3] == 0x68U) {
+				sub68 = v;
+				sub68_len = l;
+			}
 		}
 		p += 3U + (size_t)l;
 	}
 
 	if (memcmp(orig_al, host->local_al_mac, 6U) == 0)
 		return was_decrypted ? 1 : 0;
+
+	/*
+	 * Sender announces itself as CAP (its own AL in 0x68): another
+	 * controller or a zmeshd, never an RE. Do not adopt it, and forget a
+	 * peer adopted earlier, so its zmesh-agent's Search / WSC M1 reach the
+	 * standard 1905 registrar instead of the TP-Link engine.
+	 */
+	if (tp_sub68_is_self(sub68, sub68_len, orig_al, src_mac)) {
+		tp_cap_mark(orig_al, now_ms);
+		tp_cap_mark(src_mac, now_ms);
+	} else if (!was_decrypted && sub68 && sub68_len >= 12U &&
+		   tp_rd_be16(sub68 + 4U) >= 6U &&
+		   memcmp(sub68 + 6U, host->local_al_mac, 6U) == 0) {
+		/*
+		 * A plain frame whose 0x68 names this CAP: the former CAP
+		 * announcer now acts as our RE (e.g. a TP-Link unit switched
+		 * from CAP to RE). Adopt it now, not after the TTL.
+		 */
+		tp_cap_forget(orig_al);
+		tp_cap_forget(src_mac);
+	}
+	if (tp_cap_known(orig_al, now_ms) || tp_cap_known(src_mac, now_ms)) {
+		struct tp_wsc_sess *ws = tp_wsc_find_by_src(src_mac, now_ms);
+
+		if (ws)
+			tp_wsc_clear_sess(ws);
+		tp_drop_peer(orig_al, src_mac);
+		return was_decrypted ? 1 : 0;
+	}
 
 	/* Decide if this CMDU belongs to TP-Link module */
 	peer = tp_find_peer(orig_al, src_mac);
@@ -4169,20 +4711,75 @@ static int tp_process_tlvs(const struct zmesh_mod_host_api *host,
 		return 1;
 	}
 
-	/* Decrypted Topology Query (0x0002) from RE -> reply encrypted 0x0003 */
-	if (was_decrypted && msg_type == ZMESH_CMDU_TOPO_QUERY) {
-		uint8_t dev_info[16], rtlvs[192];
-		uint8_t sup_svc[2] = { 0x01U, 0x00U };
-		size_t roff = 0U;
-		memcpy(dev_info, host->local_al_mac, 6U);
-		dev_info[6] = 0x00U;
-		if (tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, ZMESH_TLV_DEVICE_INFO, dev_info, 7U) &&
-		    tp_tlv_put(rtlvs, sizeof(rtlvs), &roff, ZMESH_TLV_SUPPORTED_SERVICE, sup_svc, 2U) &&
-		    tp_tlv_put_common_tail(host, rtlvs, sizeof(rtlvs), &roff)) {
-			(void)tp_send_encrypted_cmdu(host, src_mac, ZMESH_CMDU_TOPO_RESPONSE,
-						     mid, false, 0x00U, rtlvs, roff);
+	/*
+	 * Topology Discovery (0x0000) from TP-Link RE:
+	 * If RE includes TP-Link vendor sub=0x00 (active CAP discovery probe,
+	 * sent every ~10s by TL-7DR6430 / newer EasyMesh REs), immediately reply
+	 * with TP-Link CAP Discovery (0x0000, 126B). Ignoring sub=0x00 causes RE
+	 * to declare CAP dead, bounce all 2.4G/5G VAPs, and loop 0x60 uplink confirm.
+	 */
+	if (msg_type == ZMESH_CMDU_TOPO_DISCOVERY) {
+		size_t dp = 0U;
+		while (dp + 3U <= tlv_len) {
+			uint8_t dt = tlv_buf[dp];
+			uint16_t dl = tp_rd_be16(tlv_buf + dp + 1U);
+			if (dt == ZMESH_TLV_EOM && dl == 0U)
+				break;
+			if (dp + 3U + (size_t)dl > tlv_len)
+				break;
+			if (dt == ZMESH_TLV_VENDOR_SPECIFIC && dl >= 6U &&
+			    memcmp(tlv_buf + dp + 3U, TPDS_OUI, 3U) == 0 &&
+			    tlv_buf[dp + 6U] == 0x00U) {
+				tp_send_cap_discovery(host);
+				break;
+			}
+			dp += 3U + (size_t)dl;
 		}
 		return 1;
+	}
+
+	/* Topology Query (0x0002) from TP-Link RE (encrypted or plaintext) -> reply 0x0003 */
+	if (msg_type == ZMESH_CMDU_TOPO_QUERY) {
+		tp_send_topo_response(host, peer, src_mac, mid, was_decrypted);
+		return 1;
+	}
+
+	/* Link Metric Query (0x0005) from TP-Link RE -> reply 0x0006 (TX/RX Ethernet metrics) */
+	if (msg_type == ZMESH_CMDU_LINK_METRIC_QUERY) {
+		tp_handle_link_metric_query(host, peer, src_mac, mid,
+					    tlv_buf, tlv_len, was_decrypted);
+		return 1;
+	}
+
+	/* AP Capability Query (0x8001) from TP-Link RE -> reply 0x8002 (AP Capability TLV 0xA1) */
+	if (msg_type == ZMESH_CMDU_AP_CAP_QUERY) {
+		tp_send_ap_cap_report(host, peer, src_mac, mid, was_decrypted);
+		return 1;
+	}
+
+	/* AP Metrics Query (0x800B) -> reply 0x800C (empty metrics + common_tail when CAP has no local BSS) */
+	if (msg_type == ZMESH_CMDU_AP_METRICS_QUERY) {
+		tp_send_empty_reply(host, peer, src_mac, ZMESH_CMDU_AP_METRICS_RESP,
+				    mid, was_decrypted);
+		return 1;
+	}
+
+	/* Associated STA Link Metrics Query (0x800D) -> reply 0x800E */
+	if (msg_type == ZMESH_CMDU_ASSOC_STA_METRICS_Q) {
+		tp_send_empty_reply(host, peer, src_mac, ZMESH_CMDU_ASSOC_STA_METRICS_R,
+				    mid, was_decrypted);
+		return 1;
+	}
+
+	/* Encrypted Multi-AP Reports from RE require 1905 ACK (0x8000) echoing mid */
+	if (was_decrypted &&
+	    (msg_type == ZMESH_CMDU_AP_CAP_REPORT ||
+	     msg_type == 0x800AU ||
+	     msg_type == ZMESH_CMDU_AP_METRICS_RESP ||
+	     msg_type == ZMESH_CMDU_ASSOC_STA_METRICS_R)) {
+		tp_send_empty_reply(host, peer, src_mac, ZMESH_CMDU_1905_ACK,
+				    mid, true);
+		handled = true;
 	}
 
 	/* Standard / Decrypted Topology Response (0x0003) */
@@ -4276,6 +4873,9 @@ static int tplink_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 
 	if (!host || !src_mac || !tlv_buf || tlv_len == 0U)
 		return 0;
+	/* CAP / registrar role only: a zmeshd in agent role is not a TP CAP */
+	if (!host->is_controller)
+		return 0;
 	if (memcmp(src_mac, host->local_al_mac, 6U) == 0)
 		return 0;
 
@@ -4310,7 +4910,11 @@ static int tplink_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 		 * already-paired RE still encrypts with old keys): reset pw_ready
 		 * and kick RE immediately (2s rate limit) with 0x0000 + 0x4C so
 		 * RE initiates pairwise 0x53 4-way handshake!
+		 * Not for a sender known as CAP: an older zmeshd multicasts its
+		 * own encrypted bh_info_inform, which is not an RE's traffic.
 		 */
+		if (tp_cap_known(src_mac, now_ms))
+			return 1;
 		peer = tp_find_or_alloc_peer(src_mac, src_mac, now_ms);
 		if (peer) {
 			peer->pw_ready = false;
@@ -4343,14 +4947,20 @@ static void tplink_on_tick(const struct zmesh_mod_host_api *host,
 	size_t i;
 	bool has_active_tp = false;
 
-	if (!host)
+	/*
+	 * CAP discovery, bh_info_inform and RE polling are controller duties.
+	 * An agent-role zmeshd (e.g. on a Lite FTTR slave) sending them makes
+	 * its controller adopt it as a TP-Link RE.
+	 */
+	if (!host || !host->is_controller)
 		return;
 	now_ms = tp_now_ms(host);
 
 	/* Sync any TP-Link nodes present in host table into our peer table */
 	for (i = 0U; i < node_count && nodes; ++i) {
-		if (strcmp(nodes[i].proto_id, "tplink_tpds") == 0 ||
-		    tp_is_tplink_mac(nodes[i].al_mac)) {
+		if ((strcmp(nodes[i].proto_id, "tplink_tpds") == 0 ||
+		     tp_is_tplink_mac(nodes[i].al_mac)) &&
+		    !tp_cap_known(nodes[i].al_mac, now_ms)) {
 			struct tp_peer_ctx *p = tp_find_peer(nodes[i].al_mac, nodes[i].al_mac);
 			if (!p && nodes[i].online)
 				p = tp_find_or_alloc_peer(nodes[i].al_mac, nodes[i].al_mac,
@@ -4574,9 +5184,10 @@ static zmesh_err_t tplink_exec_action(const struct zmesh_mod_host_api *host,
 		return ZMESH_OK;
 	}
 	case ZMESH_ACT_REBOOT:
-		return (tp_send_passthrough_ds(host, peer->src_mac, "reboot",
-					       "{\"method\":\"do\",\"system\":{\"reboot\":null}}") >= 0)
-		       ? ZMESH_OK : ZMESH_ERR_IO;
+		/* TP-Link TPDS reboot loses the agent/bridge state and requires a
+		 * factory reset + re-pair.  Refuse until re-enrollment after boot is
+		 * implemented, even if the action is requested directly. */
+		return ZMESH_ERR_UNSUPPORTED;
 
 	case ZMESH_ACT_TXPOWER: {
 		int lv;

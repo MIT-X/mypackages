@@ -277,6 +277,56 @@ static void test_m3_r3_iot_wired_and_mlo_exemptions(void)
 	assert(!zmeshd_roam_can_band_steer_up(e_dual, "aimesh", 20000ULL));
 }
 
+/* Stock ZTE slave: media type 0x0108 without a channel, band names as RUIDs */
+static void test_zte_radio_bands(void)
+{
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	const uint8_t ctrl[6]  = { 0x02, 0x5A, 0x4D, 0x00, 0x00, 0x01 };
+	const uint8_t al[6]    = { 0x02, 0x5A, 0x4D, 0x10, 0x20, 0x30 };
+	const uint8_t bss2[6]  = { 0x02, 0x5A, 0x4D, 0x10, 0x20, 0x31 };
+	const uint8_t guest[6] = { 0x02, 0x5A, 0x4D, 0x10, 0x20, 0x41 };
+	const uint8_t sta[6]   = { 0x02, 0xBB, 0xCC, 0xDD, 0xEE, 0x01 };
+	const uint8_t t03[] = {
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x30, 2U,
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x31, 0x01, 0x08, 0U,
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x32, 0x01, 0x08, 0U
+	};
+	const uint8_t t83[] = {
+		2U,
+		'M', 'A', 'P', '2', '4', 'G', 2U,
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x31, 4U, 'H', 'o', 'm', 'e',
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x41, 5U, 'G', 'u', 'e', 's', 't',
+		'M', 'A', 'P', '5', 'G', 'L', 1U,
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x32, 4U, 'H', 'o', 'm', 'e'
+	};
+	uint8_t cmdu[512];
+	size_t len = 0U;
+	struct zmesh_cmdu_writer w;
+
+	assert(st != NULL);
+	zmeshd_ir_register_builtins(&st->ir);
+	zmesh_cmdu_init(&w, cmdu, sizeof(cmdu), ZMESH_CMDU_TOPO_RESPONSE, 1U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_DEVICE_INFO, t03, sizeof(t03)) == ZMESH_OK);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_OPER_BSS, t83, sizeof(t83)) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &len) == ZMESH_OK);
+	assert(process_rx_cmdu(st, al, ctrl, ZMESH_ETH_P_1905, cmdu, len, NULL) == ZMESH_OK);
+	assert(st->node_count == 1U && st->nodes[0].radio_count == 2U);
+	assert(st->nodes[0].radios[0].band == 0U && st->nodes[0].radios[1].band == 1U);
+
+	/* Main to Guest BSS of the 2.4G radio: a move, not two MLO links */
+	assert(zmesh_1905_build_topo_notif_assoc(cmdu, sizeof(cmdu), &len, 2U, al, sta,
+						 bss2, true) == ZMESH_OK);
+	(void)process_rx_cmdu(st, al, ctrl, ZMESH_ETH_P_1905, cmdu, len, NULL);
+	assert(strcmp(st->node_clients[0][0].info.band, "2.4G") == 0);
+	assert(zmesh_1905_build_topo_notif_assoc(cmdu, sizeof(cmdu), &len, 3U, al, sta,
+						 guest, true) == ZMESH_OK);
+	(void)process_rx_cmdu(st, al, ctrl, ZMESH_ETH_P_1905, cmdu, len, NULL);
+	assert(st->roam_events == 1U);
+
+	zmeshd_state_free(st);
+}
+
 static void test_issue2_4_5_tlv_a2_vs_c8_and_zombie_reap(void)
 {
 	struct zmeshd_state *st = zmeshd_state_alloc();
@@ -414,6 +464,7 @@ int main(void)
 	test_m3_r1_rcpi_sanitization_and_1905_telemetry();
 	test_m3_r2_q4_ewma_glitch_immunity_and_adaptive_poll();
 	test_m3_r3_iot_wired_and_mlo_exemptions();
+	test_zte_radio_bands();
 	test_issue2_4_5_tlv_a2_vs_c8_and_zombie_reap();
 	printf("test_zmesh_roam_m3: ALL M3-R1..R3 + ISSUE #2/#4/#5 CHECKS PASSED\n");
 	return 0;
