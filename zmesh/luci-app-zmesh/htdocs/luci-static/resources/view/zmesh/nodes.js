@@ -151,7 +151,9 @@ return view.extend({
 		var isTp = (node.proto === 'tplink-easymesh');
 		var isExtAp = (node.proto === 'ext-ap');
 		var radios = Array.isArray(node.radios) ? node.radios : [];
-		var aliasOnly = !!(isExtAp || !radios.length);
+		var ncaps = (node.capabilities && typeof node.capabilities === 'object') ? node.capabilities : {};
+		var canRadioCfg = (node.proto === 'controller') || !!(ncaps.radio_cfg || ncaps.radio_override);
+		var aliasOnly = !!(isExtAp || !radios.length || !canRadioCfg);
 
 		var aliasIn = E('input', {
 			'class': 'zmesh-input',
@@ -181,11 +183,12 @@ return view.extend({
 				chOpts.push(E('option', { 'value': cs, 'selected': String(curChOv) === cs ? 'selected' : null },
 					[ cs === 'auto' ? _('Auto Optimal (Auto)') : ((_('Channel') + ' ') + cs) ]));
 			});
-			var chSel = E('select', { 'class': 'zmesh-select' }, chOpts);
+			var chSel = E('select', { 'class': 'zmesh-select', 'disabled': r.channel_unsupported ? 'disabled' : null }, chOpts);
+			var chNote = r.channel_unsupported ? E('div', { 'class': 'zmesh-sub', 'style': 'color:var(--zmesh-warn,#b26a00);margin-top:2px;' }, r.channel_note || _('This band channel cannot be changed by the vendor firmware')) : '';
 
 			var curHtOv = curOv[k + '_htmode'] || '';
 			var htOpts = [
-				E('option', { 'value': '', 'selected': !curHtOv ? 'selected' : null }, [ _('Follow Global / Keep Current (') + (r.htmode || 'HE80') + ')' ])
+				E('option', { 'value': '', 'selected': !curHtOv ? 'selected' : null }, [ _('Follow Global / Keep Current (') + (r.htmode || _('Unreported')) + ')' ])
 			];
 			(r.supported_htmodes || [ r.htmode ]).forEach(function(ht) {
 				if (!ht)
@@ -211,7 +214,8 @@ return view.extend({
 				E('strong', {}, [ bandLabel + (' ' + _('Band')) ]),
 				!is1905 ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Disable Radio Band')), disChk ]) : '',
 				E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Channel')), chSel ]),
-				(!is1905 || isTp || node.proto === 'zte-1905') ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Channel Width')), htSel ]) : '',
+				chNote,
+				(!is1905 || isTp) ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Channel Width')), htSel ]) : '',
 				isTp
 					? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Signal Strength')), pwrLvSel ])
 					: E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('TX Power (1~30 dBm)')), pwrIn ]),
@@ -234,7 +238,7 @@ return view.extend({
 					payload.ssid_override = ssidOvIn.value;
 					Object.keys(bandControls).forEach(function(k) {
 						payload[k + '_disabled'] = bandControls[k].dis.checked;
-						payload[k + '_channel'] = bandControls[k].ch.value;
+						payload[k + '_channel'] = bandControls[k].ch.disabled ? '' : bandControls[k].ch.value;
 						payload[k + '_htmode'] = bandControls[k].ht.value;
 						if (bandControls[k].lv) {
 							payload[k + '_power_level'] = bandControls[k].lv.value;
@@ -254,7 +258,10 @@ return view.extend({
 						return;
 					}
 					ui.hideModal();
-					ui.addTimeLimitedNotification(null, E('p', {}, aliasOnly ? _('Node room alias saved') : _('Node settings saved and synced')), 3000, 'notice');
+					if (res && res.warning)
+						ui.addTimeLimitedNotification(null, E('p', {}, [ _('Saved locally, but remote dispatch had warnings: ') + String(res.warning) ]), 5000, 'warning');
+					else
+						ui.addTimeLimitedNotification(null, E('p', {}, aliasOnly ? _('Node room alias saved') : _('Node settings saved and synced')), 3000, 'notice');
 					self.reloadView(container);
 				}).catch(function(err) {
 					saveModalBtn.removeAttribute('disabled');
@@ -274,7 +281,7 @@ return view.extend({
 						E('label', {}, _('Node Name / Location Alias')),
 						aliasIn
 					]),
-					(!is1905 && !isExtAp) ? E('div', { 'class': 'zmesh-row' }, [
+					(!is1905 && !isExtAp && !aliasOnly) ? E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, _('Per-Node SSID (leave empty for main SSID)')),
 						ssidOvIn
 					]) : ''
@@ -293,7 +300,8 @@ return view.extend({
 	openUpgradeModal: function(node, container) {
 		var self = this;
 		var isTp = (node.proto === 'tplink-easymesh' || node.vendor === 'TP-Link');
-		var isLocal = (node.role === 'master' || node.role === 'controller');
+		var localId = self._localNodeId || '';
+		var isLocal = localId ? (node.node_id === localId) : (node.role === 'master' || node.role === 'controller');
 		var dispName = node.alias || node.hostname || node.node_id;
 		var pollTimer = null;
 		var busy = false;
@@ -530,9 +538,10 @@ return view.extend({
 		var cfg = res[1] || {};
 		var overrides = cfg.overrides || {};
 		var nodes = dash.nodes || [];
+		self._localNodeId = dash.local_node_id || '';
 
 		var cards = nodes.map(function(n) {
-			var isLocal = n.node_id === dash.local_node_id;
+			var isLocal = (dash.local_node_id && n.node_id === dash.local_node_id);
 			var nidKey = String(n.node_id || '').toLowerCase();
 			var dispName = (overrides[nidKey] && overrides[nidKey].alias) || n.alias || n.hostname || n.node_id;
 			var isOem = api.isOemStockProto(n.proto);
@@ -543,10 +552,15 @@ return view.extend({
 			var isOnline = isLocal || (n.online !== false && !n.blocked);
 			var isFttr = !!(n.fttr_merged || n.is_fttr_onu || n.backhaul_type === 'fttr');
 			var bhTone = !isOnline ? 'muted' : (isFttr ? 'accent' : (n.backhaul_type === 'wired' ? 'ok' : 'purple'));
-			var badges = [
-				isLocal ? api.pill('accent', n.role === 'master' ? _('Wired Controller') : _('Controller')) : api.pill(bhTone, api.backhaulLabel(n.backhaul_type)),
-				api.pill('muted', api.protoTag(n))
-			];
+			var badges = [];
+			if (isLocal) {
+				badges.push(api.pill('accent', dash.role === 'master' ? _('Wired Controller') : (dash.role === 'agent' ? _('Agent') : _('Controller'))));
+			} else {
+				if (n.role === 'controller' || n.role === 'master')
+					badges.push(api.pill('accent', _('Main Controller')));
+				badges.push(api.pill(bhTone, api.backhaulLabel(n.backhaul_type)));
+			}
+			badges.push(api.pill('muted', api.protoTag(n)));
 			if (isFttr && n.onu_rx_dbm !== undefined && n.onu_rx_dbm !== null) {
 				var optTone = (n.optical_health === 'weak') ? 'warn' : (isOnline ? 'ok' : 'muted');
 				badges.push(api.pill(optTone, (n.optical_health === 'weak' ? _('Weak Optical') : _('Optical OK')) + ' (' + Number(n.onu_rx_dbm).toFixed(1) + 'dBm)'));
@@ -555,7 +569,13 @@ return view.extend({
 			var isUbusUnreach = (n.proto === 'owrt-ubus' &&
 				(n.tx_status === 'conn_refused' || n.tx_status === 'conn_failed' || n.tx_status === 'rpc_timeout'));
 			var isUbusUnauth = (n.proto === 'owrt-ubus' && !n.encrypted_ready && !n.need_re_pair);
-			if (n.need_re_pair) {
+			var isNotAdmitted = (n.admitted === false || n.tx_status === 'not_admitted');
+			if (isNotAdmitted) {
+				badges.push(E('span', {
+					'class': 'zmesh-pill warn',
+					'title': _('Node is blocked by WSC admission gate and has not received Wi-Fi credentials. Click Pair to admit it.')
+				}, _('Pending Pair / Not Admitted')));
+			} else if (n.need_re_pair) {
 				badges.push(api.pill('warn', (n.tx_status === 'auth_failed') ? _('ubus Auth Required') : _('Re-pairing Sync Required')));
 			} else if (isUbusUnreach) {
 				badges.push(E('span', {
@@ -573,6 +593,9 @@ return view.extend({
 			var detailLine = '';
 			if (n.role === 'master') {
 				detailLine = _('Wired Controller Mode (local Wi-Fi excluded from Mesh)');
+			} else if (n.role === 'controller' && !isLocal) {
+				detailLine = _('Main Controller') + ' · ' + api.backhaulLabel(n.backhaul_type) +
+					(n.backhaul_port ? (' (' + n.backhaul_port + ')') : '');
 			} else if (isExtAp && (!n.radios || !n.radios.length)) {
 				detailLine = _('Third-party Wired AP') +
 					(n.backhaul_port ? (' (' + (n.link_port_shared ? _('via') : _('Uplink')) + ' ' + n.backhaul_port + (n.link_port_shared ? (' ' + _('Shared Port')) : '') + ')') : '');
@@ -581,9 +604,12 @@ return view.extend({
 					var bKey = normBandKey(r);
 					var bTag = (bKey === '5gh') ? '5G-H' : ((r.subband === '5gl') ? '5G-L' : (bKey === '2g' ? '2.4G' : bKey.toUpperCase()));
 					var utilStr = (r.chan_util_pct && Number(r.chan_util_pct) > 0) ? (' · ' + _('Load') + ' ' + r.chan_util_pct + '%') : '';
-					var pwrStr = r.txpower_label ? _(r.txpower_label) : ((r.txpower && Number(r.txpower) > 0) ? (r.txpower + 'dBm') : _('Auto Power'));
-					return bTag + ': ' + (r.disabled ? _('Disabled') : ('CH ' + r.channel + ' · ' + r.htmode + ' · ' + pwrStr + utilStr));
+					var htStr = r.htmode ? (' · ' + r.htmode) : '';
+					var pwrStr = r.txpower_label ? _(r.txpower_label) : ((r.txpower && Number(r.txpower) > 0) ? (r.txpower + 'dBm') : (n.proto === 'controller' ? _('Auto Power') : _('Power Unreported')));
+					return bTag + ': ' + (r.disabled ? _('Disabled') : ('CH ' + r.channel + htStr + ' · ' + pwrStr + utilStr));
 				}).join('  |  ') || _('Waiting for wireless radio capability report...');
+				if (isLocal && dash.role === 'agent')
+					detailLine += '  ·  ' + _('Uplink') + ': ' + (n.backhaul_port || '-') + ' (' + api.backhaulLabel(n.backhaul_type) + ')';
 			}
 
 			var caps = n.capabilities || {};
@@ -654,6 +680,14 @@ return view.extend({
 					'class': 'zmesh-btn zmesh-btn-sm zmesh-btn-primary',
 					'click': function() { self.openNodeEditor(n, overrides[nidKey], container); }
 				}, _('Node Settings')));
+				if (n.role === 'controller' && !isLocal && n.ip) {
+					actions.push(E('a', {
+						'class': 'zmesh-btn zmesh-btn-sm',
+						'href': api.formatHostUrl(n.ip, '/cgi-bin/luci/admin/network/zmesh/nodes'),
+						'target': '_blank',
+						'rel': 'noopener'
+					}, _('Open Controller Web UI')));
+				}
 				if (n.role !== 'master' && Array.isArray(n.radios) && n.radios.length > 0) {
 					actions.push(E('button', {
 						'type': 'button',

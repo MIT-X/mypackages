@@ -438,7 +438,7 @@ static void test_stage_z2_foundation(void)
 		struct zmeshd_ir_ctx ctx;
 		struct zmesh_mod_desc bad_desc = g_mock_desc;
 
-		assert(sizeof(struct zmesh_proto_ops) == 7U * sizeof(void *));
+		assert(sizeof(struct zmesh_proto_ops) == 9U * sizeof(void *));
 		zmeshd_ir_init(&ctx);
 		bad_desc.struct_size = (uint32_t)(sizeof(struct zmesh_mod_desc) + 8U);
 		assert(zmeshd_ir_register_builtin(&ctx, &bad_desc) == ZMESH_ERR_ABI_MISMATCH);
@@ -1002,6 +1002,143 @@ static void test_tplink_topo_link_metric_ap_cap_replies(void)
 }
 #endif
 
+static void test_pr7_and_issue_regressions(void)
+{
+	struct zmesh_cmdu_writer w;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs;
+	uint8_t buf[1024];
+	size_t blen = 0U, plen = 0U;
+	const uint8_t *p;
+
+	/* 1. PR #7 + Issue #13: EXT_INTENT_DELTA split-band round-trip with empty ssid_5g + 5GH */
+	{
+		struct zmesh_intent_ir in, out;
+		memset(&in, 0, sizeof(in));
+		in.tx_id = 42U;
+		snprintf(in.ssid, sizeof(in.ssid), "HomeWiFi");
+		snprintf(in.passphrase, sizeof(in.passphrase), "pass-2g-only");
+		in.akm_mask = ZMESH_AKM_PSK2_SAE;
+		in.split_band = true;
+		/* Leave ssid_5g empty to test password-only split-band */
+		snprintf(in.passphrase_5g, sizeof(in.passphrase_5g), "pass-5g-diff");
+		snprintf(in.ssid_5gh, sizeof(in.ssid_5gh), "HomeWiFi-6G");
+		snprintf(in.passphrase_5gh, sizeof(in.passphrase_5gh), "pass-6g-diff");
+		in.akm_mask_5gh = ZMESH_AKM_SAE;
+
+		zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_VENDOR_SPECIFIC, 100U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_ext_put_intent(&w, &in, ZMESH_EXT_FLAG_ACK_REQ) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(buf, blen, &hdr, &tlvs) == ZMESH_OK);
+		p = zmesh_ext_find_sub(&tlvs, ZMESH_EXT_SUB_INTENT_DELTA, NULL, &plen);
+		assert(p != NULL);
+		assert(zmesh_ext_parse_intent(p, plen, &out) == ZMESH_OK);
+		assert(out.split_band);
+		assert(strcmp(out.ssid, "HomeWiFi") == 0);
+		assert(strcmp(out.passphrase, "pass-2g-only") == 0);
+		assert(strcmp(out.ssid_5g, "HomeWiFi") == 0);
+		assert(strcmp(out.passphrase_5g, "pass-5g-diff") == 0);
+		assert(strcmp(out.ssid_5gh, "HomeWiFi-6G") == 0);
+		assert(strcmp(out.passphrase_5gh, "pass-6g-diff") == 0);
+		assert(out.akm_mask_5gh == ZMESH_AKM_SAE);
+	}
+
+	/* 2. PR #7: truncated EXT_RADIO_CFG clears missing mask bits */
+	{
+		uint8_t trunc_payload[4] = {
+			1U,
+			(uint8_t)(ZMESH_EXT_RCFG_HAS_CHANNEL | ZMESH_EXT_RCFG_HAS_POWER |
+				  ZMESH_EXT_RCFG_HAS_DISABLED),
+			36U, 0U
+		};
+		struct zmesh_ext_radio_cfg_msg rmsg;
+		assert(zmesh_ext_parse_radio_cfg(trunc_payload, sizeof(trunc_payload), &rmsg) == ZMESH_OK);
+		assert((rmsg.mask & ZMESH_EXT_RCFG_HAS_CHANNEL) != 0U);
+		assert((rmsg.mask & ZMESH_EXT_RCFG_HAS_POWER) == 0U);
+		assert((rmsg.mask & ZMESH_EXT_RCFG_HAS_DISABLED) == 0U);
+	}
+
+	/* 3. Issue #8: ZTE DevIdenExt (00:19:C6) appended cleanly before EOM */
+	{
+		static const uint8_t al[6] = { 0x10, 0x22, 0x33, 0x44, 0x55, 0x66 };
+		static const uint8_t zte_oui[3] = { 0x00, 0x19, 0xC6 };
+		const struct zmesh_tlv_span *zv;
+
+		assert(zmesh_1905_build_discovery(buf, sizeof(buf), &blen, 200U, al, al, NULL) == ZMESH_OK);
+		assert(zmesh_1905_append_zte_dev_iden_ext(buf, sizeof(buf), &blen, al, "TestModel", "8000") == ZMESH_OK);
+		assert(zmesh_cmdu_parse(buf, blen, &hdr, &tlvs) == ZMESH_OK);
+		zv = zmesh_tlv_find_vendor(&tlvs, zte_oui);
+		assert(zv != NULL && zv->len > 140U);
+		assert(zv->val[3] == 0x02U && zv->val[4] == 0x00U && zv->val[5] == 0x09U);
+		assert(zv->val[6] == 0x40U);
+		assert(memcmp(zv->val + 9U, "ZWRT102233445566", 16U) == 0);
+	}
+
+	/* 4. Issue #10 & #12: band priority (2.4G not clobbered by multi-band 0x85; 6G 0x8F ch=1 kept; bw=0 stays 0) */
+	{
+		struct zmesh_node_ir nd;
+		static const uint8_t ruid_2g[6] = { 'M', 'A', 'P', '2', '4', 'G' };
+		static const uint8_t ruid_6g[6] = { 0x02, 0x66, 0x66, 0x66, 0x66, 0x01 };
+		static const uint8_t bss_2g[6]  = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x01 };
+		static const uint8_t bss_6g[6]  = { 0x02, 0x66, 0x66, 0x66, 0x66, 0x11 };
+		uint8_t tlv83[1 + 2 * (7 + 7 + 4)];
+		uint8_t tlv85_mb[8 + 3 * 3];
+		uint8_t tlv8f_6g[7 + 2 + 1];
+		size_t off = 0U;
+
+		tlv83[off++] = 2U;
+		memcpy(tlv83 + off, ruid_2g, 6U); off += 6U;
+		tlv83[off++] = 1U;
+		memcpy(tlv83 + off, bss_2g, 6U); off += 6U;
+		tlv83[off++] = 4U; memcpy(tlv83 + off, "T24G", 4U); off += 4U;
+		memcpy(tlv83 + off, ruid_6g, 6U); off += 6U;
+		tlv83[off++] = 1U;
+		memcpy(tlv83 + off, bss_6g, 6U); off += 6U;
+		tlv83[off++] = 4U; memcpy(tlv83 + off, "T6GH", 4U); off += 4U;
+
+		/* Multi-band 0x85 capability list on MAP24G: includes 2.4G(81) + 5G(128) + 6G(134) */
+		memcpy(tlv85_mb, ruid_2g, 6U);
+		tlv85_mb[6] = 4U; tlv85_mb[7] = 3U;
+		tlv85_mb[8] = 81U;  tlv85_mb[9] = 0U;  tlv85_mb[10] = 0U;
+		tlv85_mb[11] = 128U; tlv85_mb[12] = 0U; tlv85_mb[13] = 0U;
+		tlv85_mb[14] = 134U; tlv85_mb[15] = 0U; tlv85_mb[16] = 0U;
+
+		/* 0x8F Operating Channel Report for 6GHz ch=1 (opclass 131) */
+		memcpy(tlv8f_6g, ruid_6g, 6U);
+		tlv8f_6g[6] = 1U;
+		tlv8f_6g[7] = 131U; tlv8f_6g[8] = 1U;
+		tlv8f_6g[9] = 20U;
+
+		zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_TOPO_RESPONSE, 300U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_OPER_BSS, tlv83, (uint16_t)off) == ZMESH_OK);
+		assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_RADIO_BASIC_CAPS, tlv85_mb, (uint16_t)sizeof(tlv85_mb)) == ZMESH_OK);
+		assert(zmesh_cmdu_put_tlv(&w, 0x8FU, tlv8f_6g, (uint16_t)sizeof(tlv8f_6g)) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(buf, blen, &hdr, &tlvs) == ZMESH_OK);
+
+		memset(&nd, 0, sizeof(nd));
+		zmesh_1905_extract_topo_tlvs(&tlvs, &nd);
+		assert(nd.radio_count == 2U);
+		assert(nd.radios[0].band == 0U); /* MAP24G stays 2.4G despite 0x85 5G/6G caps */
+		assert(nd.radios[1].band == 2U && nd.radios[1].channel == 1U); /* 6GHz ch 1 preserved */
+
+		/* 0x83 only (no 0x85/0x8F/0x03 bw) leaves bw_mhz == 0 (unreported) */
+		zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_TOPO_RESPONSE, 301U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_OPER_BSS, tlv83, (uint16_t)off) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(buf, blen, &hdr, &tlvs) == ZMESH_OK);
+		memset(&nd, 0, sizeof(nd));
+		zmesh_1905_extract_topo_tlvs(&tlvs, &nd);
+		assert(nd.radio_count == 2U);
+		assert(nd.radios[0].bw_mhz == 0U);
+	}
+
+	printf("[PASS] PR #7 + Issues #8/#10/#12/#13 regression tests passed\n");
+}
+
 int main(int argc, char **argv)
 {
 	const char *mod_dir = (argc > 1) ? argv[1] : "/tmp/zmesh-controller-build/modules";
@@ -1012,6 +1149,7 @@ int main(int argc, char **argv)
 	test_zmesh_ext_hmac_and_udp();
 	test_stateful_dispatch_and_1905_tlvs();
 	test_translator_routing(mod_dir, prof_dir);
+	test_pr7_and_issue_regressions();
 #ifdef ZMESH_BUILTIN_MOD_TPLINK_TPDS
 	test_tplink_cap_announce_not_adopted();
 	test_tplink_topo_link_metric_ap_cap_replies();

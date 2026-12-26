@@ -99,6 +99,7 @@ struct zmesh_radio_ir {
 	uint8_t         bssid[6];
 	bool            bssid_verified; /* FG-ZRM-10: true only when verified unicast AP MAC */
 	uint8_t         band;           /* 0=2.4G, 1=5G, 2=6G */
+	uint8_t         band_src;       /* 0=unset, 1=0x85 single-band cap, 2=0x03 mtype, 3=channel, 4=0x8F/MAP RUID */
 	uint8_t         channel;
 	uint16_t        bw_mhz;
 	uint8_t         max_nss;
@@ -114,6 +115,9 @@ struct zmesh_radio_ir {
 	char            ssid[33];
 	char            power_level[16];   /* "high", "middle", "low", "" */
 	char            txpower_label[16]; /* human-readable level or "" */
+	/* Band was learned from an authoritative source (WSC M1 RF Bands or a
+	 * live channel); ambiguous 0x85 opclass lists must not overwrite it. */
+	uint8_t         band_locked;
 };
 
 struct zmesh_node_ir {
@@ -206,10 +210,12 @@ struct zmesh_action_ir {
 	zmesh_action_kind_t             kind;
 	uint8_t                         band;            /* 0=2.4G, 1=5G, 2=6G */
 	uint8_t                         channel;         /* 0=auto */
+	bool                            channel_set;     /* true when RPC explicitly carried "channel" */
 	char                            htmode[16];      /* "auto", "HE20", "HE40", "HE80", "HE160" */
 	char                            power_level[16]; /* "high", "middle", "low", "0", "1", "2" */
 	int8_t                          txpower_dbm;
 	bool                            disabled;
+	bool                            disabled_set; /* true only when the RPC carried an explicit "disabled" value */
 	uint8_t                         sta_mac[6];
 	uint8_t                         src_bssid[6];
 	uint8_t                         target_bssid[6];

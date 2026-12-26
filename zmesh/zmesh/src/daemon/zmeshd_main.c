@@ -35,6 +35,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -89,6 +90,14 @@ struct zmeshd_roam_cfg {
 	int8_t           roam_rssi_threshold;
 	int8_t           roam_hysteresis;
 	uint16_t         roam_cooldown_sec;
+	uint32_t         roam_assoc_grace_ms;
+	uint32_t         roam_accept_lock_ms;
+	uint8_t          roam_weak_samples;
+	bool             roam_cooldown_enable;
+	bool             roam_anti_pingpong;
+	uint32_t         roam_anti_pingpong_ms;
+	int8_t           roam_anti_pingpong_rssi;
+	uint32_t         roam_reject_backoff_ms;
 	bool             roam_auto_steer;
 	bool             roam_force;
 	bool             fast_roam_offload;
@@ -150,6 +159,9 @@ struct zmeshd_state {
 	char                       profile_dir[160];
 	char                       hook_dir[160];
 	char                       bridge[32];
+	char                       arch_mode[32];
+	char                       market_sign[16];
+	char                       local_model[49];
 	char                       local_ip[46];
 	char                       default_user[32];
 	char                       default_pass[65];
@@ -397,6 +409,14 @@ static void init_default_roam_cfg(struct zmeshd_roam_cfg *rc)
 	rc->roam_rssi_threshold = -74;
 	rc->roam_hysteresis     = 8;
 	rc->roam_cooldown_sec   = 45U;
+	rc->roam_assoc_grace_ms = (uint32_t)ZMESH_ROAM_ASSOC_GRACE_MS;
+	rc->roam_accept_lock_ms = (uint32_t)ZMESH_ROAM_ACCEPT_LOCK_MS;
+	rc->roam_weak_samples   = 2U;
+	rc->roam_cooldown_enable = false;
+	rc->roam_anti_pingpong  = true;
+	rc->roam_anti_pingpong_ms = (uint32_t)ZMESH_ROAM_ANTI_PINGPONG_MS;
+	rc->roam_anti_pingpong_rssi = ZMESH_ROAM_ANTI_PINGPONG_RSSI_DBM;
+	rc->roam_reject_backoff_ms = 10000U;
 	rc->roam_auto_steer     = true;
 	rc->roam_force          = false;
 	rc->fast_roam_offload   = true;
@@ -619,11 +639,16 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 	if (json_get_str(buf, "role", s, sizeof(s)) && s[0]) {
 		if (strcmp(s, "agent") == 0)
 			st->role = ZMESH_ROLE_AGENT;
-		else if (strcmp(s, "auto") == 0)
-			st->role = ZMESH_ROLE_AUTO;
-		else
+		else {
+			if (strcmp(s, "auto") == 0)
+				fprintf(stderr, "zmeshd: role='auto' is deprecated; defaulting to controller\n");
 			st->role = ZMESH_ROLE_CONTROLLER;
+		}
 	}
+	if (json_get_str(buf, "arch_mode", s, sizeof(s)) && s[0])
+		(void)snprintf(st->arch_mode, sizeof(st->arch_mode), "%.31s", s);
+	if (json_get_str(buf, "market_sign", s, sizeof(s)) && s[0])
+		(void)snprintf(st->market_sign, sizeof(st->market_sign), "%.15s", s);
 	if (json_get_str(buf, "bridge", s, sizeof(s)) && s[0])
 		(void)snprintf(st->bridge, sizeof(st->bridge), "%.31s", s);
 	if (json_get_str(buf, "ssid", s, sizeof(s)) && s[0])
@@ -700,6 +725,22 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 		st->roam_cfg.roam_hysteresis = (int8_t)iv;
 	if (json_get_int(buf, "roam_cooldown", &iv) && iv >= 5 && iv <= 3600)
 		st->roam_cfg.roam_cooldown_sec = (uint16_t)iv;
+	if (json_get_int(buf, "roam_assoc_grace_ms", &iv) && iv >= 500 && iv <= 60000)
+		st->roam_cfg.roam_assoc_grace_ms = (uint32_t)iv;
+	if (json_get_int(buf, "roam_accept_lock_ms", &iv) && iv >= 500 && iv <= 600000)
+		st->roam_cfg.roam_accept_lock_ms = (uint32_t)iv;
+	if (json_get_int(buf, "roam_weak_samples", &iv) && iv >= 1 && iv <= 10)
+		st->roam_cfg.roam_weak_samples = (uint8_t)iv;
+	if (json_get_bool(buf, "roam_cooldown_enable", &bv))
+		st->roam_cfg.roam_cooldown_enable = bv;
+	if (json_get_bool(buf, "roam_anti_pingpong", &bv))
+		st->roam_cfg.roam_anti_pingpong = bv;
+	if (json_get_int(buf, "roam_anti_pingpong_ms", &iv) && iv >= 5000 && iv <= 600000)
+		st->roam_cfg.roam_anti_pingpong_ms = (uint32_t)iv;
+	if (json_get_int(buf, "roam_anti_pingpong_rssi", &iv) && iv >= -95 && iv <= -40)
+		st->roam_cfg.roam_anti_pingpong_rssi = (int8_t)iv;
+	if (json_get_int(buf, "roam_reject_backoff_ms", &iv) && iv >= 1000 && iv <= 600000)
+		st->roam_cfg.roam_reject_backoff_ms = (uint32_t)iv;
 	if (json_get_bool(buf, "roam_auto_steer", &bv))
 		st->roam_cfg.roam_auto_steer = bv;
 	if (json_get_bool(buf, "roam_force", &bv))
@@ -739,6 +780,16 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 	}
 
 	load_fronthaul_config(st, buf);
+	zmeshd_roam_set_timing(&st->roam,
+			       st->roam_cfg.roam_assoc_grace_ms,
+			       st->roam_cfg.roam_accept_lock_ms,
+			       st->roam_cfg.roam_weak_samples,
+			       st->roam_cfg.roam_cooldown_enable,
+			       st->roam_cfg.roam_cooldown_sec,
+			       st->roam_cfg.roam_anti_pingpong,
+			       st->roam_cfg.roam_anti_pingpong_ms,
+			       st->roam_cfg.roam_anti_pingpong_rssi,
+			       st->roam_cfg.roam_reject_backoff_ms);
 
 	st->dp.fast_offload = st->roam_cfg.fast_roam_offload;
 	zmesh_wipe_secret(s, sizeof(s));
@@ -803,14 +854,44 @@ static size_t decode_hex(const char *hex, uint8_t *out, size_t out_cap)
 	return n;
 }
 
+static int find_node_idx(const struct zmeshd_state *st, const uint8_t al_mac[6]);
+
+static bool zte_dev_iden_allowed(const struct zmeshd_state *st,
+				 const uint8_t *peer_mac)
+{
+	int idx;
+
+	if (!st || strcmp(st->arch_mode, "easymesh_std") == 0)
+		return false;
+	if (!zmeshd_ir_find_module(&st->ir, "zte_oem"))
+		return false;
+	if (!peer_mac)
+		return true;
+	idx = find_node_idx(st, peer_mac);
+	if (idx >= 0) {
+		const char *pid = st->nodes[idx].proto_id;
+		if (strcmp(pid, "tplink_tpds") == 0 ||
+		    strcmp(pid, "aimesh") == 0 ||
+		    strcmp(pid, "zml2") == 0 ||
+		    strcmp(pid, "zmesh_ext") == 0)
+			return false;
+	}
+	return true;
+}
+
 static void send_topo_query_to(struct zmeshd_state *st, const uint8_t dst_mac[6])
 {
-	uint8_t buf[128];
+	uint8_t buf[384];
 	size_t len = 0U;
 
 	if (!st || !st->net.l2_active || !dst_mac)
 		return;
 	if (zmesh_1905_build_topo_query(buf, sizeof(buf), &len, ++st->mid_seq) == ZMESH_OK) {
+		if (zte_dev_iden_allowed(st, dst_mac))
+			(void)zmesh_1905_append_zte_dev_iden_ext(buf, sizeof(buf), &len,
+								 st->net.local_mac,
+								 st->local_model,
+								 st->market_sign);
 		(void)zmeshd_net_send_l2(&st->net, dst_mac, ZMESH_ETH_P_1905, buf, len);
 	}
 }
@@ -1093,7 +1174,9 @@ static int upsert_node_idx(struct zmeshd_state *st,
 		struct zmesh_node_ir *dst = &st->nodes[idx];
 		if (in->name[0])
 			(void)snprintf(dst->name, sizeof(dst->name), "%s", in->name);
-		if (in->vendor[0])
+		if (in->vendor[0] &&
+		    !(strcmp(in->vendor, "WFA EasyMesh") == 0 && dst->vendor[0] &&
+		      strcmp(dst->vendor, "WFA EasyMesh") != 0))
 			(void)snprintf(dst->vendor, sizeof(dst->vendor), "%s", in->vendor);
 		if (in->model[0] && (!dst->model[0] || !is_generic_model_name(in->model)))
 			(void)snprintf(dst->model, sizeof(dst->model), "%s", in->model);
@@ -1161,14 +1244,31 @@ static int upsert_node_idx(struct zmeshd_state *st,
 				if (!dr && dst->radio_count < ZMESH_MAX_RADIOS) {
 					dr = &dst->radios[dst->radio_count++];
 					*dr = *sr;
-					if (dr->band == 0U && dr->channel > 14U)
+					if (dr->channel > 14U && dr->band == 0U) {
 						dr->band = 1U;
+						if (dr->band_src < 3U)
+							dr->band_src = 3U;
+					} else if (dr->channel >= 1U && dr->channel <= 14U &&
+						   (dr->band == 1U ||
+						    (dr->band == 2U && dr->band_src < 4U))) {
+						dr->band = 0U;
+						if (dr->band_src < 3U)
+							dr->band_src = 3U;
+					}
 					continue;
 				}
 				if (dr) {
 					dr->present = true;
-					if (sr->band != 0U || dr->channel <= 14U)
+					if (sr->band_src > 0U && sr->band_src >= dr->band_src) {
 						dr->band = sr->band;
+						dr->band_src = sr->band_src;
+					} else if (dr->band_src == 0U && sr->band_src == 0U &&
+							   !dr->band_locked &&
+							   (sr->band != 0U || dr->channel <= 14U)) {
+						dr->band = sr->band;
+					}
+					if (sr->channel > 0U && sr->band_locked)
+						dr->band_locked = 1U;
 					if (!zmesh_mac_is_zero(sr->ruid))
 						memcpy(dr->ruid, sr->ruid, 6U);
 					if (!zmesh_mac_is_zero(sr->bssid)) {
@@ -1178,8 +1278,17 @@ static int upsert_node_idx(struct zmeshd_state *st,
 					}
 					if (sr->channel > 0U)
 						dr->channel = sr->channel;
-					if (dr->band == 0U && dr->channel > 14U)
+					if (dr->channel > 14U && dr->band == 0U) {
 						dr->band = 1U;
+						if (dr->band_src < 3U)
+							dr->band_src = 3U;
+					} else if (dr->channel >= 1U && dr->channel <= 14U &&
+						   (dr->band == 1U ||
+						    (dr->band == 2U && dr->band_src < 4U))) {
+						dr->band = 0U;
+						if (dr->band_src < 3U)
+							dr->band_src = 3U;
+					}
 					if (sr->bw_mhz > 0U)
 						dr->bw_mhz = sr->bw_mhz;
 					if (sr->htmode[0])
@@ -1321,6 +1430,11 @@ static int run_roam_hooks(struct zmeshd_state *st,
 /* ---- Vendor-agnostic zmesh_mod_host_api callbacks ---- */
 
 static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *host);
+static int host_send_autocfg_resp(void *host_ctx, const uint8_t dst_mac[6],
+				  uint16_t mid, uint8_t band, bool include_ext);
+static int host_send_ctrl_topo_resp(void *host_ctx, const uint8_t dst_mac[6],
+				    uint16_t mid, bool include_ext);
+static int host_send_topo_query(void *host_ctx, const uint8_t dst_mac[6]);
 #ifndef ZMESH_NO_WSC
 static bool host_peer_admitted(void *host_ctx, const uint8_t src_mac[6]);
 #endif
@@ -1640,6 +1754,7 @@ static void host_report_client(void *host_ctx, const uint8_t node_al[6],
 	uint8_t prev_owner_al[6] = { 0, 0, 0, 0, 0, 0 };
 	uint8_t prev_bssid[6] = { 0, 0, 0, 0, 0, 0 };
 	bool roamed_cross_node = false;
+	bool same_node_recent = false;
 
 	if (!st || !node_al || !cli || zmesh_mac_is_zero(cli->mac))
 		return;
@@ -1664,6 +1779,23 @@ static void host_report_client(void *host_ctx, const uint8_t node_al[6],
 			   !node_matches_radio_bssid(&st->nodes[idx], clean_cli.bssid)) {
 			memset(clean_cli.bssid, 0, 6U);
 			st->roam.unknown_bssid_dropped++;
+		}
+	}
+
+	/* If this MAC was already reported on this same node/BSS very recently,
+	 * a leftover local_hapd entry is a stale cache and must not be counted
+	 * as a fresh cross-node roam (would reset roam assoc grace each poll). */
+	{
+		uint8_t pc = st->node_client_cnt[idx];
+		for (c = 0U; c < pc && c < ZMESH_MAX_REMOTE_CLIENTS; ++c) {
+			const struct zmesh_remote_sta *ps = &st->node_clients[idx][c];
+			if (memcmp(ps->info.mac, cli->mac, 6U) == 0 &&
+			    memcmp(ps->info.bssid, clean_cli.bssid, 6U) == 0 &&
+			    now_ms >= ps->last_seen_ms &&
+			    now_ms - ps->last_seen_ms < 5000ULL) {
+				same_node_recent = true;
+				break;
+			}
 		}
 	}
 
@@ -1726,7 +1858,7 @@ static void host_report_client(void *host_ctx, const uint8_t node_al[6],
 						}
 						return;
 					}
-					if (!roamed_cross_node) {
+					if (!roamed_cross_node && !same_node_recent) {
 						memcpy(prev_owner_al, st->net.local_mac, 6U);
 						memcpy(prev_bssid, st->local_hapd.clients[lc].bssid, 6U);
 						roamed_cross_node = true;
@@ -1956,6 +2088,9 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 	host->report_client = host_report_client;
 	host->prune_node_clients = host_prune_node_clients;
 	host->next_mid = host_next_mid;
+	host->send_autocfg_resp = host_send_autocfg_resp;
+	host->send_ctrl_topo_resp = host_send_ctrl_topo_resp;
+	host->send_topo_query = host_send_topo_query;
 	host->get_node_cred = host_get_node_cred;
 	host->is_node_unbound = host_is_node_unbound;
 
@@ -3454,6 +3589,85 @@ static void fill_ctrl_ext_caps(const struct zmeshd_state *st,
 	caps->role = (uint8_t)st->role;
 	caps->proto_mode = ZMESH_PROTO_MODE_ZMESH_EXT;
 	(void)snprintf(caps->backend_id, sizeof(caps->backend_id), "zmeshd");
+	zmesh_read_os_version(caps->fw_ver, sizeof(caps->fw_ver));
+}
+
+/* Build and send a fragment-safe controller Topology Response (0x0003).
+ * include_ext=false omits the ZMesh-Ext vendor TLV (used by vendor modules
+ * that only speak standard EasyMesh TLVs). */
+static void send_ctrl_topo_resp(struct zmeshd_state *st, const uint8_t dst_mac[6],
+				uint16_t mid, bool include_ext)
+{
+	struct zmesh_ext_caps_msg ext;
+	bool has_ext = false;
+	size_t txlen = 0U;
+
+	if (include_ext) {
+		fill_ctrl_ext_caps(st, &ext, &has_ext);
+	} else {
+		has_ext = false;
+	}
+	if (zmesh_1905_build_ctrl_topo_resp_tlvs(
+		    st->topo_resp_tlvs, sizeof(st->topo_resp_tlvs), &txlen,
+		    st->net.local_mac,
+		    st->local_hapd.radios, st->local_hapd.radio_count,
+		    st->local_hapd.clients, st->local_hapd.client_count,
+		    st->nodes, st->node_count, dst_mac,
+		    has_ext ? &ext : NULL) == ZMESH_OK) {
+		/* ZTE peer onboarding: append the vendor dev-iden ext TLV
+		 * (kept out of the builder so the stock path stays clean). */
+		if (zte_dev_iden_allowed(st, dst_mac))
+			(void)zmesh_1905_append_zte_dev_iden_ext_tlv(
+				st->topo_resp_tlvs, sizeof(st->topo_resp_tlvs),
+				&txlen, st->net.local_mac, st->local_model,
+				st->market_sign);
+		(void)host_send_cmdu_frag(st, dst_mac, ZMESH_CMDU_TOPO_RESPONSE,
+					  mid, 0U, st->topo_resp_tlvs, txlen);
+	}
+}
+
+/* ABI v3 host callbacks for vendor modules that implement a custom
+ * registration sequence or standard 0x0008/0x0003 sends. */
+static int host_send_autocfg_resp(void *host_ctx, const uint8_t dst_mac[6],
+				  uint16_t mid, uint8_t band, bool include_ext)
+{
+	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
+	struct zmesh_ext_caps_msg ext;
+	bool has_ext = false;
+	uint8_t buf[256];
+	size_t len = 0U;
+
+	if (!st || !dst_mac)
+		return (int)ZMESH_ERR_INVAL;
+	if (include_ext) {
+		fill_ctrl_ext_caps(st, &ext, &has_ext);
+	}
+	if (zmesh_1905_build_autocfg_resp(buf, sizeof(buf), &len, mid,
+					  st->net.local_mac, band,
+					  has_ext ? &ext : NULL) != ZMESH_OK)
+		return (int)ZMESH_ERR_NOSPC;
+	return (int)zmeshd_net_send_l2(&st->net, dst_mac, ZMESH_ETH_P_1905, buf, len);
+}
+
+static int host_send_ctrl_topo_resp(void *host_ctx, const uint8_t dst_mac[6],
+				    uint16_t mid, bool include_ext)
+{
+	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
+
+	if (!st || !dst_mac)
+		return (int)ZMESH_ERR_INVAL;
+	send_ctrl_topo_resp(st, dst_mac, mid, include_ext);
+	return (int)ZMESH_OK;
+}
+
+static int host_send_topo_query(void *host_ctx, const uint8_t dst_mac[6])
+{
+	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
+
+	if (!st || !dst_mac)
+		return (int)ZMESH_ERR_INVAL;
+	send_topo_query_to(st, dst_mac);
+	return (int)ZMESH_OK;
 }
 
 static void send_periodic_discovery(struct zmeshd_state *st)
@@ -3467,6 +3681,11 @@ static void send_periodic_discovery(struct zmeshd_state *st)
 	if (zmesh_1905_build_discovery(buf, sizeof(buf), &len, ++st->mid_seq,
 				       st->net.local_mac, st->net.local_mac,
 				       has_ext ? &ext : NULL) == ZMESH_OK) {
+		if (zte_dev_iden_allowed(st, NULL))
+			(void)zmesh_1905_append_zte_dev_iden_ext(buf, sizeof(buf), &len,
+								 st->net.local_mac,
+								 st->local_model,
+								 st->market_sign);
 		(void)zmeshd_net_send_l2(&st->net, ZMESH_1905_MCAST_MAC,
 					 ZMESH_ETH_P_1905, buf, len);
 	}
@@ -3907,7 +4126,8 @@ static bool wsc_m2_split(const struct zmeshd_state *st, const struct zmesh_tlv_i
 
 	if (bands == 0U)
 		bands = 0x03U;
-	if (!cfg->split_band || !cfg->ssid_5g[0] ||
+	if (!cfg->split_band ||
+	    (!cfg->ssid_5g[0] && !cfg->passphrase_5g[0] && cfg->akm_mask_5g == 0U) ||
 	    (bands & 0x01U) == 0U || (bands & 0x06U) == 0U)
 		return false;
 	p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_CAPS, NULL, &plen);
@@ -3918,7 +4138,8 @@ static bool wsc_m2_split(const struct zmeshd_state *st, const struct zmesh_tlv_i
 	in[0] = *cfg;
 	in[0].split_band = false;
 	in[1] = in[0];
-	(void)snprintf(in[1].ssid, sizeof(in[1].ssid), "%s", cfg->ssid_5g);
+	if (cfg->ssid_5g[0])
+		(void)snprintf(in[1].ssid, sizeof(in[1].ssid), "%s", cfg->ssid_5g);
 	if (cfg->passphrase_5g[0])
 		(void)snprintf(in[1].passphrase, sizeof(in[1].passphrase), "%s",
 			       cfg->passphrase_5g);
@@ -3990,6 +4211,18 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 		return;
 
 	if (!wsc_m1_admit(st, src_mac, st->wsc_sess.enrollee_mac, &admit_reason)) {
+		/* Tell the agent why its M1 was refused so status.json / LuCI
+		 * can show "open pairing on the controller" instead of only
+		 * configured=false. */
+		struct zmesh_cmdu_writer rw;
+		uint8_t reason = (admit_reason && strcmp(admit_reason, "no_profile") == 0) ? 2U : 1U;
+
+		zmesh_cmdu_init(&rw, txbuf, sizeof(st->tx_frag_buf),
+				ZMESH_CMDU_VENDOR_SPECIFIC, ++st->mid_seq,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		if (zmesh_ext_put_wsc_reject(&rw, reason, st->wps_gate ? 1U : 0U, 0U) == ZMESH_OK &&
+		    zmesh_cmdu_finish(&rw, &txlen) == ZMESH_OK)
+			(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905, txbuf, txlen);
 		zmesh_wsc_session_clear(&st->wsc_sess);
 		return;
 	}
@@ -4011,6 +4244,42 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 		(void)snprintf(st->rx_wnode.serial_number, sizeof(st->rx_wnode.serial_number),
 			       "%s", st->wsc_sess.peer_serial);
 	widx = upsert_node_idx(st, &st->rx_wnode, NULL);
+	if (widx >= 0) {
+		(void)zmeshd_ir_identify_node(&st->ir, &st->nodes[widx],
+					      st->wsc_sess.peer_vendor,
+					      st->wsc_sess.peer_model);
+		(void)zmeshd_ir_prepare_m2(&st->ir, &st->nodes[widx], &st->wsc_sess);
+		/*
+		 * WSC M1 RF Bands 0x01/0x02 is authoritative for the radio's
+		 * band. Stock agents such as Realtek TYFCA1 can advertise both
+		 * radios with 5G opclasses; bind the M1 radio ID to the correct
+		 * band here so node management never shows two 5G radios.
+		 */
+		if (st->wsc_sess.peer_rf_bands == ZMESH_RENEW_2G ||
+		    st->wsc_sess.peer_rf_bands == ZMESH_RENEW_5G) {
+			uint8_t b = (st->wsc_sess.peer_rf_bands == ZMESH_RENEW_2G) ? 0U : 1U;
+			struct zmesh_node_ir *wn = &st->nodes[widx];
+			struct zmesh_radio_ir *rr = NULL;
+			uint8_t ri;
+			for (ri = 0U; ri < wn->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
+				if (memcmp(wn->radios[ri].ruid, ruid, 6U) == 0 ||
+				    memcmp(wn->radios[ri].bssid, ruid, 6U) == 0) {
+					rr = &wn->radios[ri];
+					break;
+				}
+			}
+			if (!rr && wn->radio_count < ZMESH_MAX_RADIOS) {
+				rr = &wn->radios[wn->radio_count++];
+				memset(rr, 0, sizeof(*rr));
+				memcpy(rr->ruid, ruid, 6U);
+				rr->present = true;
+			}
+			if (rr) {
+				rr->band = b;
+				rr->band_locked = 1U;
+			}
+		}
+	}
 	/*
 	 * An M2 with the untouched profile would open a network "ZMesh" on the
 	 * agent, bridged into this LAN. Once a profile is set, renew_tick() asks
@@ -4022,9 +4291,14 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 		zmesh_wsc_session_clear(&st->wsc_sess);
 		return;
 	}
-	/* Stock ZTE runs WSC per band; other agents answer any Renew for all radios */
-	if ((st->wsc_sess.peer_rf_bands == ZMESH_RENEW_2G ||
-	     st->wsc_sess.peer_rf_bands == ZMESH_RENEW_5G) && wsc_peer_is_zte(st, src_mac, tlvs))
+	/*
+	 * Agents that send one M1 per band (stock ZTE, Realtek/TYFCA1, H3C
+	 * HL202-DU) report RF Bands 0x01 (2.4G) or 0x02 (5G) in the M1. Mark
+	 * only that band fetched so renew_tick() can still ask for the other
+	 * band; an M1 carrying both bands keeps ZMESH_RENEW_BANDS.
+	 */
+	if (st->wsc_sess.peer_rf_bands == ZMESH_RENEW_2G ||
+	    st->wsc_sess.peer_rf_bands == ZMESH_RENEW_5G)
 		bands = st->wsc_sess.peer_rf_bands;
 
 	fprintf(stderr,
@@ -4077,6 +4351,42 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 #endif
 
 ZMESH_NOINLINE
+static void handle_rx_fw_status(struct zmeshd_state *st,
+				const uint8_t src_mac[6],
+				const struct zmesh_tlv_index *tlvs)
+{
+	const uint8_t *p;
+	size_t plen = 0U;
+	uint8_t stage = 0U, err = 0U;
+	char msg[96] = "", emsg[192], mac_s[18];
+	const char *sname;
+	FILE *fp;
+
+	(void)st;
+	p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_FW_STATUS, NULL, &plen);
+	if (!p || !zmesh_ext_parse_fw_status(p, plen, &stage, &err, msg, sizeof(msg)))
+		return;
+	sname = (stage == 1U) ? "downloaded" : (stage == 2U) ? "verified" :
+		(stage == 3U) ? "flashing" : "error";
+	(void)snprintf(mac_s, sizeof(mac_s), "%02x:%02x:%02x:%02x:%02x:%02x",
+		       src_mac[0], src_mac[1], src_mac[2],
+		       src_mac[3], src_mac[4], src_mac[5]);
+	zmesh_json_escape(emsg, sizeof(emsg), msg);
+	fp = fopen("/tmp/zmesh_fw_node_status.json.tmp", "w");
+	if (!fp)
+		return;
+	fprintf(fp,
+		"{\"node_id\":\"%s\",\"stage\":\"%s\",\"err\":%u,"
+		"\"message\":\"%s\",\"ts\":%lu}\n",
+		mac_s, sname, (unsigned)err, emsg,
+		(unsigned long)time(NULL));
+	fclose(fp);
+	(void)rename("/tmp/zmesh_fw_node_status.json.tmp",
+		     "/tmp/zmesh_fw_node_status.json");
+	fprintf(stderr, "zmeshd: FW status from %s stage=%s err=%u %s\n",
+		mac_s, sname, (unsigned)err, msg);
+}
+
 static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 				   const uint8_t src_mac[6], const uint8_t dst_mac[6],
 				   uint16_t ethertype,
@@ -4132,6 +4442,13 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 				return ZMESH_ERR_PARSE;
 		}
 
+		if (hdr.msg_type == ZMESH_CMDU_VENDOR_SPECIFIC &&
+		    zmesh_tlv_scan(tlv_buf, tlv_len, &st->rx_tlvs) == ZMESH_OK &&
+		    zmesh_ext_find_sub(&st->rx_tlvs, ZMESH_EXT_SUB_FW_STATUS, NULL, NULL)) {
+			handle_rx_fw_status(st, src_mac, &st->rx_tlvs);
+			return ZMESH_OK;
+		}
+
 		build_host_api(st, &host);
 		if (zmeshd_ir_dispatch_rx_cmdu(&st->ir, &host, src_mac, hdr.msg_type,
 					       hdr.mid, hdr.flags, tlv_buf, tlv_len) > 0) {
@@ -4178,6 +4495,16 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 				parse_sta_link_metrics_tlvs(st, midx, &st->rx_tlvs);
 			}
 			return ZMESH_OK;
+		} else if (hdr.msg_type == ZMESH_CMDU_CHANNEL_SEL_RESP) {
+			uint8_t rid[6], code = 0xFFU;
+			if (zmesh_1905_parse_channel_sel_resp(&st->rx_tlvs, rid, &code)) {
+				fprintf(stderr,
+					"zmeshd: CHAN_SEL_RESP src=%02x:%02x:%02x:%02x:%02x:%02x radio=%02x:%02x:%02x:%02x:%02x:%02x code=%u\n",
+					src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5],
+					rid[0], rid[1], rid[2], rid[3], rid[4], rid[5],
+					(unsigned)code);
+			}
+			return ZMESH_OK;
 		}
 	}
 
@@ -4211,25 +4538,18 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 				zmesh_tlv_find(&st->rx_tlvs, ZMESH_TLV_AUTOCFG_FREQ_BAND);
 			uint8_t band = (fb && fb->len >= 1U) ? fb->val[0] : ZMESH_1905_BAND_5G;
 			if (zmesh_1905_build_autocfg_resp(txbuf, sizeof(st->tx_frag_buf), &txlen,
-							  hdr.mid, band,
+							  hdr.mid, st->net.local_mac, band,
 							  has_ext ? &ext : NULL) == ZMESH_OK) {
+				if (zte_dev_iden_allowed(st, src_mac))
+					(void)zmesh_1905_append_zte_dev_iden_ext(
+						txbuf, sizeof(st->tx_frag_buf), &txlen,
+						st->net.local_mac, st->local_model,
+						st->market_sign);
 				(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905,
 							 txbuf, txlen);
 			}
 		} else if (hdr.msg_type == ZMESH_CMDU_TOPO_QUERY) {
-			/* host_send_cmdu_frag() uses st->tx_frag_buf as its frame
-			 * buffer, so build the TLV template in st->topo_resp_tlvs
-			 * (kept in zmeshd_state rather than stack to stay under
-			 * -Wframe-larger-than=1536) to avoid memcpy() overlap. */
-			if (zmesh_1905_build_ctrl_topo_resp_tlvs(
-					st->topo_resp_tlvs, sizeof(st->topo_resp_tlvs), &txlen,
-					st->net.local_mac,
-					st->local_hapd.radios, st->local_hapd.radio_count,
-					st->local_hapd.clients, st->local_hapd.client_count,
-					has_ext ? &ext : NULL) == ZMESH_OK) {
-				(void)host_send_cmdu_frag(st, src_mac, ZMESH_CMDU_TOPO_RESPONSE,
-							  hdr.mid, 0U, st->topo_resp_tlvs, txlen);
-			}
+			send_ctrl_topo_resp(st, src_mac, hdr.mid, true);
 		}
 #ifndef ZMESH_NO_WSC
 		else if (hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_WSC) {
@@ -4239,6 +4559,8 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 	}
 	return rc;
 }
+
+static bool node_may_get_profile(const struct zmeshd_state *st, const struct zmesh_node_ir *nd);
 
 static const char *backhaul_name(zmesh_backhaul_tier_t b)
 {
@@ -4335,7 +4657,7 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 			     "\"hw_ver\":\"%s\",\"eth_layout\":\"%s\",\"role\":\"%s\","
 			     "\"backhaul_type\":\"%s\",\"hops\":%u,\"link_rssi_dbm\":%d,"
 			     "\"link_tx_mbps\":%u,\"link_rx_mbps\":%u,\"light_state\":%d,"
-			     "\"encrypted_ready\":%s,\"need_re_pair\":%s,\"tx_status\":\"%s\","
+			     "\"encrypted_ready\":%s,\"need_re_pair\":%s,\"admitted\":%s,\"tx_status\":\"%s\","
 			     "\"ssh_managed\":%s,\"online\":%s,\"rx_packets\":%u,"
 			     "\"last_seen_ms\":%llu,"
 			     "\"capabilities\":{\"led\":%s,\"locate\":%s,\"reboot\":%s,"
@@ -4353,6 +4675,7 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 			     (int)nd->light_state,
 			     nd->encrypted_ready ? "true" : "false",
 			     nd->need_re_pair ? "true" : "false",
+			     node_may_get_profile(st, nd) ? "true" : "false",
 			     etxst,
 			     nd->ssh_managed ? "true" : "false",
 			     nd->online ? "true" : "false",
@@ -4723,6 +5046,7 @@ static void rpc_handle_reload(struct zmeshd_state *st, char *resp, size_t resp_s
 	int loaded_profs = zmeshd_ir_scan_profile_dir(&st->ir, st->profile_dir);
 	const char *m11r;
 
+	st->intent.tx_id++;
 #ifndef ZMESH_NO_WSC
 	renew_profile_loaded(st);
 #endif
@@ -4747,9 +5071,9 @@ static void rpc_handle_reload(struct zmeshd_state *st, char *resp, size_t resp_s
  * unbound it, and a 1905 agent only once the WSC gate admits it, the same as
  * for its M1. tplink_tpds, owrt_ubus and aimesh nodes are adopted on their own.
  */
-static bool node_may_get_profile(struct zmeshd_state *st, const struct zmesh_node_ir *nd)
+static bool node_may_get_profile(const struct zmeshd_state *st, const struct zmesh_node_ir *nd)
 {
-	if (host_is_node_unbound(st, nd->al_mac))
+	if (host_is_node_unbound((void *)st, nd->al_mac))
 		return false;
 	if (strcmp(nd->proto_id, "tplink_tpds") == 0 ||
 	    strcmp(nd->proto_id, "owrt_ubus") == 0 ||
@@ -4757,7 +5081,7 @@ static bool node_may_get_profile(struct zmeshd_state *st, const struct zmesh_nod
 	    strcmp(nd->proto_id, "zml2") == 0)
 		return true;
 #ifndef ZMESH_NO_WSC
-	return host_peer_admitted(st, nd->al_mac);
+	return host_peer_admitted((void *)st, nd->al_mac);
 #else
 	return true;
 #endif
@@ -5086,6 +5410,11 @@ static void format_roam_status_json(struct zmeshd_state *st, char *out, size_t o
 		"\"roam_11k\":%s,\"roam_11v\":%s,\"band_steering\":%s,"
 		"\"roam_auto_steer\":%s,\"roam_hysteresis\":%d,"
 		"\"roam_rssi_2g\":%d,\"roam_rssi_5g\":%d,\"fast_roam_offload\":%s,"
+		"\"roam_assoc_grace_ms\":%u,\"roam_accept_lock_ms\":%u,"
+		"\"roam_weak_samples\":%u,\"roam_cooldown_enable\":%s,"
+		"\"roam_cooldown\":%u,\"roam_anti_pingpong\":%s,"
+		"\"roam_anti_pingpong_ms\":%u,\"roam_anti_pingpong_rssi\":%d,"
+		"\"roam_reject_backoff_ms\":%u,"
 		"\"local_radios\":[",
 		st->effective_11r ? "true" : "false",
 		roam_11r_mode_str(st->roam_cfg.roam_11r_mode),
@@ -5100,7 +5429,16 @@ static void format_roam_status_json(struct zmeshd_state *st, char *out, size_t o
 		(int)st->roam_cfg.roam_hysteresis,
 		(int)st->roam_cfg.roam_rssi_2g,
 		(int)st->roam_cfg.roam_rssi_5g,
-		st->roam_cfg.fast_roam_offload ? "true" : "false");
+		st->roam_cfg.fast_roam_offload ? "true" : "false",
+		(unsigned)st->roam_cfg.roam_assoc_grace_ms,
+		(unsigned)st->roam_cfg.roam_accept_lock_ms,
+		(unsigned)st->roam_cfg.roam_weak_samples,
+		st->roam_cfg.roam_cooldown_enable ? "true" : "false",
+		(unsigned)st->roam_cfg.roam_cooldown_sec,
+		st->roam_cfg.roam_anti_pingpong ? "true" : "false",
+		(unsigned)st->roam_cfg.roam_anti_pingpong_ms,
+		(int)st->roam_cfg.roam_anti_pingpong_rssi,
+		(unsigned)st->roam_cfg.roam_reject_backoff_ms);
 
 	{
 		bool first = true;
@@ -5228,6 +5566,22 @@ static void rpc_handle_pair(struct zmeshd_state *st, const char *req, char *resp
 	}
 }
 
+static bool parse_sha256_hex(const char *s, uint8_t out[32])
+{
+	size_t i;
+
+	if (!s || strlen(s) < 64U)
+		return false;
+	for (i = 0U; i < 32U; ++i) {
+		int hi = hex_nibble(s[i * 2U]);
+		int lo = hex_nibble(s[i * 2U + 1U]);
+		if (hi < 0 || lo < 0)
+			return false;
+		out[i] = (uint8_t)((hi << 4) | lo);
+	}
+	return true;
+}
+
 ZMESH_NOINLINE
 static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 				   char *resp, size_t resp_sz)
@@ -5283,6 +5637,50 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 			} else if (strcmp(act, "query") == 0) {
 				send_topo_query_to(st, mac);
 				ok = true;
+			} else if (strcmp(act, "upgrade") == 0) {
+				char url[200] = "", sha_s[80] = "";
+				uint8_t sha[32];
+				int sz_i = 0;
+				bool keep_cfg = true;
+
+				if (strcmp(st->nodes[i].proto_id, "zmesh_ext") != 0) {
+					err_str = "unsupported";
+				} else if (!json_get_str(req, "fw_url", url, sizeof(url)) ||
+					   !json_get_str(req, "fw_sha256", sha_s, sizeof(sha_s)) ||
+					   !json_get_int(req, "fw_size", &sz_i) ||
+					   sz_i < 65536 || sz_i > 100663296 ||
+					   !parse_sha256_hex(sha_s, sha) ||
+					   strncmp(url, "http://", 7U) != 0 ||
+					   strlen(url) > 191U) {
+					err_str = "invalid upgrade parameters";
+				} else {
+					struct zmesh_cmdu_writer uw;
+					size_t ulen = 0U;
+					zmesh_err_t urc;
+
+					(void)json_get_bool(req, "fw_keep_cfg", &keep_cfg);
+					zmesh_cmdu_init(&uw, st->tx_frag_buf,
+							sizeof(st->tx_frag_buf),
+							ZMESH_CMDU_VENDOR_SPECIFIC,
+							++st->mid_seq,
+							ZMESH_1905_FLAG_LAST_FRAG);
+					if (zmesh_ext_put_fw_upgrade(&uw, keep_cfg ? 1U : 0U,
+								     (uint32_t)sz_i, sha, url,
+								     0U) != ZMESH_OK ||
+					    zmesh_cmdu_finish(&uw, &ulen) != ZMESH_OK) {
+						err_str = "build upgrade frame failed";
+					} else {
+						urc = zmeshd_net_send_l2(&st->net, mac,
+									 ZMESH_ETH_P_1905,
+									 st->tx_frag_buf, ulen);
+						ok = (urc == ZMESH_OK);
+						err_str = err_to_str(urc);
+						if (ok)
+							fprintf(stderr,
+								"zmeshd: FW_UPGRADE sent to %s size=%d keep=%d url=%s\n",
+								mac_s, sz_i, keep_cfg ? 1 : 0, url);
+					}
+				}
 			} else {
 				zmesh_action_kind_t kind = parse_action_kind(act);
 				if (kind == ZMESH_ACT_NONE) {
@@ -5303,16 +5701,26 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 					act_ir.band = 1U;
 					if (json_get_str(req, "band", sbuf, sizeof(sbuf)))
 						act_ir.band = parse_band_str(sbuf);
-					if (json_get_int(req, "channel", &iv) && iv >= 0 && iv <= 255)
+					if (json_get_int(req, "channel", &iv) && iv >= 0 && iv <= 255) {
 						act_ir.channel = (uint8_t)iv;
+						act_ir.channel_set = true;
+					}
 					(void)json_get_str(req, "htmode", act_ir.htmode,
 							   sizeof(act_ir.htmode));
 					(void)json_get_str(req, "power_level", act_ir.power_level,
 							   sizeof(act_ir.power_level));
 					if (json_get_int(req, "txpower", &iv) && iv >= -128 && iv <= 127)
 						act_ir.txpower_dbm = (int8_t)iv;
-					if (json_get_bool(req, "disabled", &bv))
+					if (json_get_bool(req, "disabled", &bv)) {
+						/*
+						 * Track "explicitly set" separately:
+						 * false is a meaningful value (turn the
+						 * radio back on), so an absent field
+						 * must not silently mean disabled=false.
+						 */
 						act_ir.disabled = bv;
+						act_ir.disabled_set = true;
+					}
 					if (json_get_str(req, "sta_mac", sbuf, sizeof(sbuf)))
 						(void)zmesh_parse_mac(sbuf, act_ir.sta_mac);
 					if (json_get_str(req, "src_bssid", sbuf, sizeof(sbuf)))
@@ -5613,6 +6021,24 @@ static struct zmeshd_state *zmeshd_state_alloc(void)
 	(void)snprintf(st->hook_dir, sizeof(st->hook_dir), "%s", ZMESH_DEFAULT_HOOK_DIR);
 	(void)snprintf(st->bridge, sizeof(st->bridge), "br-lan");
 	(void)snprintf(st->default_user, sizeof(st->default_user), "root");
+	(void)snprintf(st->arch_mode, sizeof(st->arch_mode), "zmesh_hybrid");
+	(void)snprintf(st->market_sign, sizeof(st->market_sign), "8000");
+	(void)snprintf(st->local_model, sizeof(st->local_model), "ZMesh");
+	{
+		FILE *mfp = fopen("/tmp/sysinfo/model", "r");
+		if (mfp) {
+			if (fgets(st->local_model, sizeof(st->local_model), mfp)) {
+				size_t ml = strlen(st->local_model);
+				while (ml > 0U && (st->local_model[ml - 1U] == '\n' ||
+						   st->local_model[ml - 1U] == '\r' ||
+						   st->local_model[ml - 1U] == ' '))
+					st->local_model[--ml] = '\0';
+				if (ml == 0U)
+					(void)snprintf(st->local_model, sizeof(st->local_model), "ZMesh");
+			}
+			(void)fclose(mfp);
+		}
+	}
 	(void)snprintf(st->ft_block_reason, sizeof(st->ft_block_reason), "none");
 	st->wps_gate = true;
 	{
@@ -5724,10 +6150,11 @@ int main(int argc, char **argv)
 			const char *r = argv[++i];
 			if (strcmp(r, "agent") == 0)
 				st->role = ZMESH_ROLE_AGENT;
-			else if (strcmp(r, "auto") == 0)
-				st->role = ZMESH_ROLE_AUTO;
-			else
+			else {
+				if (strcmp(r, "auto") == 0)
+					fprintf(stderr, "zmeshd: --role auto is deprecated; defaulting to controller\n");
 				st->role = ZMESH_ROLE_CONTROLLER;
+			}
 		} else if (strcmp(argv[i], "--dump-modules") == 0)
 			dump_only = true;
 		else {
@@ -5798,10 +6225,30 @@ int main(int argc, char **argv)
 		if (g_reload) {
 			g_reload = 0;
 			(void)load_json_config(st, st->conf_path);
+			st->intent.tx_id++;
+			zmeshd_reconcile_ft_state(st, zmesh_mono_ms());
 #ifndef ZMESH_NO_WSC
 			enrolled_load(st);
 			renew_profile_loaded(st);
 #endif
+			if (st->role == ZMESH_ROLE_CONTROLLER && profile_is_set(st)) {
+				size_t ni;
+				struct zmesh_tx_frame tx;
+				(void)broadcast_autocfg_renew(st);
+				for (ni = 0U; ni < st->node_count; ++ni) {
+					if (!node_may_get_profile(st, &st->nodes[ni]))
+						continue;
+					if (zmeshd_ir_lower_intent(&st->ir, &st->nodes[ni],
+								   &st->intent, &tx) == ZMESH_OK &&
+					    tx.len > 0U) {
+						(void)zmeshd_net_send_l2(&st->net, tx.dst_mac,
+									 tx.ethertype, tx.buf, tx.len);
+						(void)snprintf(st->nodes[ni].tx_status,
+							       sizeof(st->nodes[ni].tx_status),
+							       "syncing");
+					}
+				}
+			}
 		}
 
 		idx_ipc = (int)nfds;
@@ -5917,10 +6364,31 @@ int main(int argc, char **argv)
 				uint8_t lc;
 				zmeshd_local_hapd_poll(&st->local_hapd, now);
 				for (lc = 0U; lc < st->local_hapd.client_count; ++lc) {
+					const struct zmesh_client_ir *lcl =
+						&st->local_hapd.clients[lc];
+					bool on_remote = false;
+					size_t rn;
+					uint8_t rc;
+					for (rn = 0U; rn < st->node_count && !on_remote; ++rn) {
+						for (rc = 0U; rc < st->node_client_cnt[rn]; ++rc) {
+							const struct zmesh_remote_sta *rs =
+								&st->node_clients[rn][rc];
+							if (memcmp(rs->info.mac, lcl->mac, 6U) == 0 &&
+							    now >= rs->last_seen_ms &&
+							    now - rs->last_seen_ms < 4000ULL) {
+								on_remote = true;
+								break;
+							}
+						}
+					}
+					/* Stale local_hapd entry while the STA is actively
+					 * reported by a remote node: do not let it flip
+					 * owner/assoc grace every poll. */
+					if (on_remote)
+						continue;
 					(void)zmeshd_roam_observe_sta(
 						&st->roam, st->net.local_mac, 0,
-						&st->local_hapd.clients[lc],
-						st->roam_cfg.roam_rssi_2g,
+						lcl, st->roam_cfg.roam_rssi_2g,
 						st->roam_cfg.roam_rssi_5g, now);
 				}
 				st->last_hapd_poll_ms = now;

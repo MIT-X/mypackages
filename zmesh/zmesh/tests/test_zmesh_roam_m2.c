@@ -350,7 +350,7 @@ static void test_m2_r3_r4_special_ssid_gc_frag_and_twin_hapd(void)
 				tlv_big, sizeof(tlv_big), &tlv_big_len,
 				st->local_hapd.radios[0].bssid,
 				st->local_hapd.radios, 2U,
-				big_clis, 200U, NULL) == ZMESH_OK);
+				big_clis, 200U, NULL, 0U, NULL, NULL) == ZMESH_OK);
 		assert(tlv_big_len > 1700U); /* Exceeds 1470B single-frame limit -> multi-fragment! */
 
 		memcpy(full_cmdu, "\x00\x00\x00\x03\x00\x77\x00\x80", 8U);

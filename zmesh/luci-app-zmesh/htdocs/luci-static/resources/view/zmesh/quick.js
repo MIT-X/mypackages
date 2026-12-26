@@ -16,7 +16,7 @@ return view.extend({
 	render: function(res) {
 		var cfg = res[0] || {};
 		var dash = res[1] || {};
-		var isAgent = (dash.role === 'agent' && (cfg.role === 'agent' || cfg.role === 'auto'));
+		var isAgent = (dash.role === 'agent' && cfg.role === 'agent');
 		var showTriband5gh = !!(dash.has_triband_5gh || (cfg.ssid_5gh && cfg.ssid_5gh.length > 0));
 
 		var enInput = E('input', { 'type': 'checkbox', 'checked': cfg.enabled ? 'checked' : null });
@@ -29,8 +29,7 @@ return view.extend({
 		]);
 
 		var roleSel = E('select', { 'class': 'zmesh-select' }, [
-			E('option', { 'value': 'auto', 'selected': cfg.role === 'auto' ? 'selected' : null }, _('Auto Detect')),
-			E('option', { 'value': 'controller', 'selected': cfg.role === 'controller' ? 'selected' : null }, _('Controller (with local Wi-Fi)')),
+			E('option', { 'value': 'controller', 'selected': (!cfg.role || cfg.role === 'controller' || cfg.role === 'auto') ? 'selected' : null }, _('Controller (with local Wi-Fi)')),
 			E('option', { 'value': 'master', 'selected': cfg.role === 'master' ? 'selected' : null }, _('Wired Controller (manage agents only; keep local Wi-Fi unchanged)')),
 			E('option', { 'value': 'agent', 'selected': cfg.role === 'agent' ? 'selected' : null }, _('Agent Node'))
 		]);
@@ -284,7 +283,7 @@ return view.extend({
 					el.removeAttribute('disabled');
 			});
 			if (saveBtn)
-				saveBtn.textContent = meshOn ? _('Save & Sync Mesh') : _('Save (Stop Mesh Service)');
+				saveBtn.textContent = meshOn ? (roleSel.value === 'agent' ? _('Save') : _('Save & Sync Mesh')) : _('Save (Stop Mesh Service)');
 			renderBssSlots();
 		}
 
@@ -328,13 +327,17 @@ return view.extend({
 						ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || '') ]), 4000, 'danger');
 					else if (!wantOn)
 						ui.addTimeLimitedNotification(null, E('p', {}, _('Mesh service disabled; background daemon stopped')), 3000, 'notice');
+					else if (r && r.role === 'agent')
+						ui.addTimeLimitedNotification(null, E('p', {}, _('Saved; wireless settings are delivered by the controller')), 3000, 'notice');
+					else if (r && Number(r.not_admitted || 0) > 0)
+						ui.addTimeLimitedNotification(null, E('p', {}, [ _('Settings saved, but ') + String(r.not_admitted) + _(' node(s) were skipped because they are not admitted yet. Open Pair on Mesh Nodes to authorize them.') ]), 6000, 'warning');
 					else
 						ui.addTimeLimitedNotification(null, E('p', {}, _('Mesh service started; Wi-Fi and topology settings saved and synced to online nodes')), 3000, 'notice');
 				}).catch(function() {
 					saveBtn.removeAttribute('disabled');
 				});
 			}
-		}, cfg.enabled ? _('Save & Sync Mesh') : _('Save (Stop Mesh Service)'));
+		}, cfg.enabled ? (roleSel.value === 'agent' ? _('Save') : _('Save & Sync Mesh')) : _('Save (Stop Mesh Service)'));
 
 		enInput.addEventListener('change', applyLockState);
 		roleSel.addEventListener('change', applyLockState);
@@ -343,7 +346,7 @@ return view.extend({
 		return E('div', { 'class': 'zmesh-root' }, [
 			disabledHint,
 			(isAgent && cfg.enabled) ? E('div', { 'class': 'zmesh-banner' }, [
-				E('span', {}, _('Currently in Agent mode; wireless settings are synced by the controller. To switch to Controller, change “Node Role” and save.'))
+				E('span', {}, _('Currently in Agent mode; the Wi-Fi values below are delivered by the controller (read-only). To switch to Controller, change “Node Role” and save.'))
 			]) : '',
 			masterHint,
 			E('div', { 'class': 'zmesh-card' }, [

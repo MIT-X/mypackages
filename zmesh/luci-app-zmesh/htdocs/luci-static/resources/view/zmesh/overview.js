@@ -415,9 +415,10 @@ return view.extend({
 			]));
 
 		var isOemStock = api.isOemStockProto(node.proto);
+		var isLocalAgent = (node.profile_id === 'local_agent');
 		var isTpStockRe = (node.role === 'agent' && node.proto === 'tplink-easymesh');
-		var isRemovable = (node.role === 'agent');
-		var nodeUrl = (node.role === 'agent' && !isTpStockRe) ? api.formatHostUrl(node.ip, isOemStock ? '/' : '/cgi-bin/luci/') : '';
+		var isRemovable = (node.role === 'agent') && !isLocalAgent;
+		var nodeUrl = (node.role === 'agent' && !isTpStockRe && !isLocalAgent) ? api.formatHostUrl(node.ip, isOemStock ? '/' : '/cgi-bin/luci/') : '';
 		var delBtn = isRemovable ? E('button', {
 			'type': 'button',
 			'class': 'btn cbi-button-negative zmesh-btn zmesh-btn-danger',
@@ -594,12 +595,12 @@ return view.extend({
 				var isWired = (c.conn_type === 'wired' || c.conn_type === 'lan');
 				var isGuestIot = (c.vap_role === 'guest' || c.vap_role === 'iot');
 				var is2g = (!isWired && c.band === '2.4G');
-				var is5gMlo = (!isWired && !is2g);
+				var is5gMlo = (!isWired && (c.band === '5G' || c.band === '6G' || c.band === 'MLO' || !!c.is_mlo));
 				if (isWired)
 					cntWired++;
 				else if (is2g)
 					cnt2g++;
-				else
+				else if (is5gMlo)
 					cnt5g++;
 				if (isGuestIot)
 					cntGuestIot++;
@@ -820,10 +821,25 @@ return view.extend({
 								(_('Guest Wi-Fi timer active; auto-off in ~') + Math.ceil(d.guest_remaining_sec / 60) + (' ' + _('min.'))))))
 			]) : '',
 
+			(isAgent && d.enabled && d.agent_status && !d.agent_status.running) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+				E('span', {}, [
+					d.agent_status.installed === false
+						? _('Managed Agent mode is enabled, but zmesh-agent is not installed. Install zmesh-agent or switch back to Controller mode.')
+						: _('Managed Agent mode is enabled, but zmesh-agent is not running (no radios or Wi-Fi configuration can be applied). Check /etc/init.d/zmesh-agent status or save settings again to restart.')
+				])
+			]) : '',
+
+			(isAgent && d.agent_status && (d.agent_status.pairing_required || (d.agent_status.last_reject && d.agent_status.last_reject !== ''))) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+				E('span', {}, [
+					_('Controller rejected this agent (pairing window closed). Open pairing on the controller (Start Pairing / pair start) and retry.'),
+					d.agent_status.last_log ? (' · ' + d.agent_status.last_log) : ''
+				])
+			]) : '',
+
 			(isAgent || isUncfg) ? E('div', { 'class': 'zmesh-banner' }, [
 				E('span', {}, [
 					isAgent ?
-						(_('This device is in Managed Agent mode; Wi-Fi and roaming policies are synced by controller (') + (d.controller_ip || 'L2-1905') + _('). Hold the physical WPS button for ≥8s or click the button on the right to unbind and restore 192.168.1.1.')) :
+						(_('This device is in Managed Agent mode; Wi-Fi and roaming policies are synced by controller (') + (d.controller_ip || 'L2-1905') + _('). Click the button on the right to unbind and restore standalone router configuration.')) :
 						_('Mesh is not yet active on this device (silent by default to prevent accidental binding). For a primary gateway without a physical WPS button, click “Start as Controller & Pair”, then press the Mesh / WPS button on the vendor agent; to join as an agent, click “Join Controller as Agent”.')
 				]),
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
@@ -832,11 +848,11 @@ return view.extend({
 						'class': 'zmesh-btn zmesh-btn-primary',
 						'click': function() { self.triggerWpsPair(container, 'controller'); }
 					}, _('Start as Controller & Pair (120s)')) : '',
-					E('button', {
+					(!isAgent) ? E('button', {
 						'type': 'button',
 						'class': isUncfg ? 'zmesh-btn' : 'zmesh-btn zmesh-btn-primary',
 						'click': function() { self.triggerWpsPair(container, 'agent'); }
-					}, _('Join Controller as Agent (120s)')),
+					}, _('Join Controller as Agent (120s)')) : '',
 					(isAgent && d.enabled) ? E('button', {
 						'type': 'button',
 						'class': 'zmesh-btn zmesh-btn-danger',
@@ -902,8 +918,10 @@ return view.extend({
 						E('div', { 'class': 'zmesh-stat-k' }, _('Primary Wi-Fi (SSID)')),
 						E('div', { 'class': 'zmesh-stat-v' }, [
 							(d.smart_connect === false && d.ssid_5g && d.ssid_5g !== d.ssid) ?
-							((d.ssid || '-') + ' / ' + d.ssid_5g + (d.ssid_5gh ? (' / ' + d.ssid_5gh) : '')) :
-							((d.ssid || '-') + (d.mlo_enable ? ' · MLO' : '') + (d.iot_enabled ? ' + IoT' : '')) ])
+							((d.ssid || '-') + ' / ' + d.ssid_5g + (d.ssid_5gh ? (' / ' + d.ssid_5gh) : '') +
+								(d.ssid_source === 'controller' ? (' · ' + _('from controller')) : '')) :
+							((d.ssid || '-') + ((d.mlo_enable && d.mlo_capable) ? ' · MLO' : '') + (d.iot_enabled ? ' + IoT' : '') +
+								(d.ssid_source === 'controller' ? (' · ' + _('from controller')) : '')) ])
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, _('Online Nodes')),
@@ -940,11 +958,14 @@ return view.extend({
 					E('div', { 'class': 'zmesh-head' }, [
 						E('div', {}, [
 							E('h3', { 'class': 'zmesh-title' }, _('Network Topology')),
-							E('div', { 'class': 'zmesh-sub' }, _('Shows each node link type and rate; click any node to inspect ports, LEDs, and connected clients'))
+							E('div', { 'class': 'zmesh-sub' }, isAgent ?
+								_('Agent mode shows only this node and its controller; open the controller Web UI for the full cluster topology') :
+								_('Shows each node link type and rate; click any node to inspect ports, LEDs, and connected clients'))
 						]),
 						E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;' }, [
 							d.l2_ready ? api.pill('accent', _('IEEE 1905.1 Ready')) : '',
 							d.lldp_ready ? api.pill('cyan', _('LLDP Neighbor Discovery')) : '',
+							ctrlUrl ? E('a', { 'class': 'zmesh-btn zmesh-btn-sm', 'href': ctrlUrl, 'target': '_blank', 'rel': 'noopener' }, _('Open Controller Web UI')) : '',
 							topoToggleBtn
 						])
 					]),

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 // Run with `node --test tests/core.test.mjs` after running `python3 scripts/check-js.py`.
 import core from './core-runtime.mjs';
 
@@ -114,4 +115,41 @@ assert.equal(core.pickActiveWan(dualPartial.list, 'missing', null).name, 'wan2')
 assert.equal(core.pickActiveWan(dualPartial.list, null, null).name, 'wan2');
 assert.equal(core.pickActiveWan(null, null, { name: 'wan', up: true }).name, 'wan');
 
-console.log('Passed public-address, freshness, WAN isolation, uplink role labels, counter reset, CPU, rateParts, version, multi-WAN and history merge checks');
+// Dashboard ingestSamples: prefer fresh collector latest_rate over raw counter delta,
+// falling back to raw counter delta when collector is inactive/stale/partial/missing.
+{
+	const dashSrc = fs.readFileSync(new URL('../packages/luci-app-maofan/htdocs/luci-static/resources/maofan/dashboard.js', import.meta.url), 'utf8');
+	const fnSrc = dashSrc.slice(dashSrc.indexOf('function ingestSamples'), dashSrc.indexOf('function resolveDeviceRates'));
+	const runIngest = new Function('core', `
+		let samples = [], lastWanDevice = null, needHistory = true;
+		${fnSrc}
+		return function(seq) {
+			samples = []; lastWanDevice = null; needHistory = true;
+			let out = null;
+			for (const s of seq) out = ingestSamples(s);
+			return { out, samples };
+		};
+	`)(core);
+	for (const kind of ['missing', 'stale', 'old_tick', 'inactive', 'partial', 'valid', 'valid_zero', 'repeat']) {
+		const s = {
+			wan: { device: 'pppoe-wan' }, time: 104, uptime: 104,
+			counters: { rx: 300, tx: 600 }, _previous: { uptime: 101, counters: { rx: 0, tx: 0 } },
+			collector: { running: true, updated: 103, interval: 3 },
+			latest_rate: { time: 103, rx: 1000, tx: 2000 }
+		};
+		if (kind === 'missing') s.latest_rate = null;
+		if (kind === 'stale') s.latest_rate.time = s.collector.updated = 90;
+		if (kind === 'old_tick') s.latest_rate.time = 100;
+		if (kind === 'inactive') s.collector.running = false;
+		if (kind === 'partial') s.latest_rate.tx = null;
+		if (kind === 'valid_zero') s.latest_rate.rx = s.latest_rate.tx = 0;
+		const res = runIngest(kind === 'repeat' ? [s, s] : [s]);
+		const expRx = kind === 'valid_zero' ? 0 : ((kind === 'valid' || kind === 'repeat') ? 1000 : 100);
+		assert.equal(res.out.rx, expRx, `ingestSamples ${kind} rx`);
+		assert.equal(res.out.tx, expRx * 2, `ingestSamples ${kind} tx`);
+		assert.equal(res.samples.length, 1, `ingestSamples ${kind} sample count`);
+		assert.equal(res.samples[0].time, expRx === 100 ? 104 : 103, `ingestSamples ${kind} time`);
+	}
+}
+
+console.log('Passed public-address, freshness, WAN isolation, uplink role labels, counter reset, CPU, rateParts, version, multi-WAN, ingestSamples and history merge checks');

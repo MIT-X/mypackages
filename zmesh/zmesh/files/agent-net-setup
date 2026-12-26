@@ -1,0 +1,174 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Configure this OpenWrt/ImmortalWrt node to operate as a ZMesh agent:
+#  - bridge WAN physical port(s) into br-lan when blind WAN plug is enabled
+#  - disable WAN/WAN6 autostart
+#  - disable the LAN DHCP server and switch LAN to DHCP client
+#  - save the original network/dhcp/firewall config once for agent-net-restore
+set -u
+
+BRIDGE="br-lan"
+BLIND="1"
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--bridge)
+			[ $# -ge 2 ] && BRIDGE="$2"
+			shift 2
+			;;
+		--blind-wan)
+			[ $# -ge 2 ] && BLIND="$2"
+			shift 2
+			;;
+		*)
+			shift
+			;;
+	esac
+done
+case "$BRIDGE" in
+	""|*[!A-Za-z0-9_.-]*) BRIDGE="br-lan" ;;
+esac
+case "$BLIND" in
+	1|true|yes|on) BLIND="1" ;;
+	*) BLIND="0" ;;
+esac
+
+BACKUP_DIR="/etc/zmesh-agent-net-backup"
+ADDED_FILE="$BACKUP_DIR/wan_bridged"
+
+mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+
+net_sections() {
+	uci show network 2>/dev/null | sed -n 's/^network\.\([^.]*\)=interface$/\1/p'
+}
+
+bridge_section() {
+	local sec name
+	for sec in $(uci show network 2>/dev/null | sed -n 's/^network\.\([^.]*\)=device$/\1/p'); do
+		name="$(uci -q get "network.$sec.name" 2>/dev/null || true)"
+		if [ "$name" = "$BRIDGE" ]; then
+			printf '%s\n' "$sec"
+			return 0
+		fi
+	done
+	return 1
+}
+
+wan_device() {
+	local sec dev
+	for sec in $(net_sections); do
+		case "$sec" in
+			wan*) ;;
+			*) continue ;;
+		esac
+		dev="$(uci -q get "network.$sec.device" 2>/dev/null || true)"
+		[ -n "$dev" ] || dev="$(uci -q get "network.$sec.ifname" 2>/dev/null || true)"
+		case "$dev" in
+			""|"$BRIDGE"|lo) continue ;;
+		esac
+		[ -e "/sys/class/net/$dev" ] || continue
+		[ -d "/sys/class/net/$dev/wireless" ] && continue
+		[ -d "/sys/class/net/$dev/bridge" ] && continue
+		printf '%s\n' "$dev"
+	done | awk '!seen[$0]++'
+}
+
+# Detect a device that was already configured as an agent by an older build
+# (LAN DHCP client + DHCP server off + WAN disabled).  Such a config must not
+# become the restore snapshot, otherwise unbind would restore agent mode.
+is_legacy_agent_net() {
+	local sec disabled=0
+	[ "$(uci -q get network.lan.proto 2>/dev/null || true)" = "dhcp" ] || return 1
+	[ "$(uci -q get dhcp.lan.ignore 2>/dev/null || true)" = "1" ] || \
+		[ "$(uci -q get dhcp.lan.dhcpv4 2>/dev/null || true)" = "disabled" ] || return 1
+	for sec in $(net_sections); do
+		case "$sec" in
+			wan*) ;;
+			*) continue ;;
+		esac
+		if [ "$(uci -q get "network.$sec.disabled" 2>/dev/null || true)" = "1" ] || \
+		   [ "$(uci -q get "network.$sec.auto" 2>/dev/null || true)" = "0" ]; then
+			disabled=1
+		fi
+	done
+	[ "$disabled" = "1" ]
+}
+
+# Keep the first pre-agent snapshot; repeated saves must not overwrite it.
+if [ ! -f "$BACKUP_DIR/network" ]; then
+	if is_legacy_agent_net; then
+		logger -t zmesh-agent-net "existing agent network detected; skip snapshot (restore will use standalone fallback)"
+		: > "$ADDED_FILE"
+	else
+		for f in network dhcp firewall; do
+			[ -f "/etc/config/$f" ] && cp -f "/etc/config/$f" "$BACKUP_DIR/$f"
+		done
+		: > "$ADDED_FILE"
+		chmod 600 "$BACKUP_DIR/"* 2>/dev/null || true
+	fi
+fi
+[ -f "$ADDED_FILE" ] || : > "$ADDED_FILE"
+
+
+# 1. Disable WAN/WAN6 interfaces so they cannot race the LAN bridge/DHCP.
+for sec in $(net_sections); do
+	case "$sec" in
+		wan*) ;;
+		*) continue ;;
+	esac
+	uci -q get "network.$sec" >/dev/null 2>&1 || continue
+	uci set "network.$sec.disabled=1"
+	uci set "network.$sec.auto=0"
+done
+
+# 2. Blind WAN plug: add WAN physical port(s) to the bridge when enabled;
+#    remove only ports we previously added when disabled.
+BR_SEC="$(bridge_section || true)"
+if [ -n "$BR_SEC" ]; then
+	if [ "$BLIND" = "1" ] && [ -f "$BACKUP_DIR/network" ]; then
+		for dev in $(wan_device); do
+			cur="$(uci -q get "network.$BR_SEC.ports" 2>/dev/null || true)"
+			if ! printf '%s\n' "$cur" | tr ' ' '\n' | grep -Fxq "$dev"; then
+				uci add_list "network.$BR_SEC.ports=$dev"
+			fi
+			grep -Fxq "$dev" "$ADDED_FILE" 2>/dev/null || printf '%s\n' "$dev" >> "$ADDED_FILE"
+		done
+	else
+		while IFS= read -r dev; do
+			[ -n "$dev" ] || continue
+			uci -q del_list "network.$BR_SEC.ports=$dev" 2>/dev/null || true
+		done < "$ADDED_FILE"
+		: > "$ADDED_FILE"
+	fi
+fi
+
+# 3. Agent is not a DHCP server: stop dnsmasq/odhcpd on LAN.
+if uci -q get dhcp.lan >/dev/null 2>&1; then
+	uci set dhcp.lan.ignore=1
+	uci set dhcp.lan.dhcpv4=disabled
+	uci set dhcp.lan.dhcpv6=disabled
+	uci set dhcp.lan.ra=disabled
+	uci set dhcp.lan.ndp=disabled
+fi
+
+# 4. Obtain the agent management address from the controller/main LAN.
+if uci -q get network.lan >/dev/null 2>&1; then
+	uci set network.lan.proto=dhcp
+	uci -q delete network.lan.ipaddr
+	uci -q delete network.lan.netmask
+	uci -q delete network.lan.gateway
+	uci -q delete network.lan.broadcast
+	uci -q delete network.lan.dns
+fi
+
+uci commit network 2>/dev/null || true
+uci commit dhcp 2>/dev/null || true
+logger -t zmesh-agent-net "configured agent network bridge=$BRIDGE blind_wan=$BLIND"
+
+# Let the LuCI RPC return before the network reconfiguration drops the session.
+(
+	sleep 1
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+	/etc/init.d/network reload >/dev/null 2>&1 || true
+) >/dev/null 2>&1 </dev/null &
+exit 0

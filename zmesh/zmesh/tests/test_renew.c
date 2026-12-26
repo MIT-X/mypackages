@@ -333,14 +333,19 @@ static void test_zte_bands(void)
 	assert(run(st, &t, 10500U, 0x61U) == 1U);
 	state_done(st);
 
-	/* An agent of another make answers a Renew for all its radios */
+	/* A standard per-band EasyMesh agent (e.g. Realtek/H3C) sends one M1 per band:
+	 * after 2.4G M1, Renew only asks for the missing 5G band until 5G M1 arrives. */
 	st = new_state();
 	enroll(st, 0x62U);
 	hear(st, 0x62U, false);
 	send_m1_rf(st, 0x62U, 0x62U, ZMESH_RENEW_2G, false);
+	g_rf = ZMESH_RENEW_5G;
+	assert(run(st, &t, 10500U, 0x62U) == 1U);
+	send_m1_rf(st, 0x62U, 0x62U, ZMESH_RENEW_5G, false);
 	assert(run(st, &t, 7200000U, 0x62U) == 0U);
+	g_rf = ZMESH_RENEW_BANDS;
 	state_done(st);
-	printf("[PASS] Renew again: stock ZTE per band, Guest\n");
+	printf("[PASS] Renew again: per-band EasyMesh / stock ZTE, Guest\n");
 }
 
 static void test_other_agents(void)

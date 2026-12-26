@@ -391,6 +391,7 @@ for (let r in radios) {
 		const ch = trim('' + (local_ov[`${rk}_channel`] || ''));
 		const ht = trim('' + (local_ov[`${rk}_htmode`] || ''));
 		const txp = trim('' + (local_ov[`${rk}_txpower`] || ''));
+		const lv = lc(trim('' + (local_ov[`${rk}_power_level`] || '')));
 		const dis = local_ov[`${rk}_disabled`];
 		if (length(ch) > 0)
 			set_if_diff(dev, 'channel', ch);
@@ -400,6 +401,11 @@ for (let r in radios) {
 			set_if_diff(dev, 'txpower', '' + int(+txp));
 		else if (txp == 'auto')
 			del_if_set(dev, 'txpower');
+		else if (lv in [ 'high', 'middle', 'low' ]) {
+			/* Same dBm mapping as the ZMesh-Ext radio_cfg txpower command */
+			const lv_dbm = (lv == 'high') ? 30 : ((lv == 'middle') ? 20 : 10);
+			set_if_diff(dev, 'txpower', '' + lv_dbm);
+		}
 		if (dis != null) {
 			radio_explicit_dis = (dis == '1');
 			set_if_diff(dev, 'disabled', radio_explicit_dis ? '1' : '0');
@@ -444,14 +450,23 @@ for (let r in radios) {
 		let t_enc = enc_raw;
 		let t_key = key;
 		if (!smart_connect && band == '5g') {
+			const raw_k5 = (g.key_5g != null && length(trim('' + g.key_5g)) > 0)
+				? trim('' + g.key_5g)
+				: ((g.passphrase_5g != null && length(trim('' + g.passphrase_5g)) > 0) ? trim('' + g.passphrase_5g) : '');
 			t_ssid = length(trim('' + (g.ssid_5g || ''))) > 0 ? trim('' + g.ssid_5g) : (ssid + sfx);
 			t_enc = length(trim('' + (g.encryption_5g || ''))) > 0 ? trim('' + g.encryption_5g) : enc_raw;
-			t_key = (g.key_5g != null && length(trim('' + g.key_5g)) > 0) ? trim('' + g.key_5g) : key;
+			t_key = length(raw_k5) > 0 ? raw_k5 : key;
 		} else if (!smart_connect && (band == '5gh' || band == '6g')) {
+			const raw_k5 = (g.key_5g != null && length(trim('' + g.key_5g)) > 0)
+				? trim('' + g.key_5g)
+				: ((g.passphrase_5g != null && length(trim('' + g.passphrase_5g)) > 0) ? trim('' + g.passphrase_5g) : '');
+			const raw_k5h = (g.key_5gh != null && length(trim('' + g.key_5gh)) > 0)
+				? trim('' + g.key_5gh)
+				: ((g.passphrase_5gh != null && length(trim('' + g.passphrase_5gh)) > 0) ? trim('' + g.passphrase_5gh) : '');
 			const fb5 = length(trim('' + (g.ssid_5g || ''))) > 0 ? trim('' + g.ssid_5g) : (ssid + (band == '6g' ? '-6G' : '-5G2'));
 			t_ssid = length(trim('' + (g.ssid_5gh || ''))) > 0 ? trim('' + g.ssid_5gh) : fb5;
 			t_enc = length(trim('' + (g.encryption_5gh || ''))) > 0 ? trim('' + g.encryption_5gh) : (g.encryption_5g || enc_raw);
-			t_key = (g.key_5gh != null && length(trim('' + g.key_5gh)) > 0) ? trim('' + g.key_5gh) : ((g.key_5g != null && length(trim('' + g.key_5g)) > 0) ? trim('' + g.key_5g) : key);
+			t_key = length(raw_k5h) > 0 ? raw_k5h : (length(raw_k5) > 0 ? raw_k5 : key);
 		}
 		const ov_ssid = local_ov ? trim('' + (local_ov.ssid_override || '')) : '';
 		if (length(ov_ssid) > 0)

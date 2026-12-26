@@ -41,7 +41,7 @@ if [ "$(uci -q get zmesh.global._migrated_zte_mesh 2>/dev/null || echo 0)" != "1
 				;;
 			role)
 				case "$val" in
-					main) val="controller" ;;
+					main|auto) val="controller" ;;
 					slave) val="agent" ;;
 				esac
 				uci set "zmesh.global.role=${val}"
@@ -84,6 +84,7 @@ if [ "$(uci -q get zmesh.global._migrated_zte_mesh 2>/dev/null || echo 0)" != "1
 		uci add_list "zmesh.global.acl_mac=${mac}"
 	done
 
+	uci set zmesh.global.zte_acd='1'
 	uci set zmesh.global._migrated_zte_mesh='1'
 	dirty=1
 else
@@ -94,6 +95,21 @@ else
 		uci set "zmesh.global.${opt}=${val}"
 		dirty=1
 	done
+fi
+
+if [ "$(uci -q get zmesh.global.role 2>/dev/null || true)" = "auto" ]; then
+	uci set zmesh.global.role='controller'
+	dirty=1
+fi
+
+# Clear obsolete legacy agent_disabled flag (replaced by user_disabled + enabled)
+if [ -n "$(uci -q get zmesh.global.agent_disabled 2>/dev/null || true)" ]; then
+	uci delete zmesh.global.agent_disabled 2>/dev/null || true
+	dirty=1
+fi
+if [ -n "$(uci -q get zte_mesh.global.agent_disabled 2>/dev/null || true)" ]; then
+	uci delete zte_mesh.global.agent_disabled 2>/dev/null || true
+	uci commit zte_mesh 2>/dev/null || true
 fi
 
 [ "$dirty" -eq 1 ] && uci commit zmesh

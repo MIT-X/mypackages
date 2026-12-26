@@ -28,7 +28,7 @@ extern "C" {
  * reordered, and every such change bumps this version (v3 appends after
  * peer_admitted / exec_action).
  */
-#define ZMESH_MOD_ABI_VERSION   2U
+#define ZMESH_MOD_ABI_VERSION   3U
 #define ZMESH_MOD_ENTRY_SYMBOL  "zmesh_mod_get_desc"
 
 typedef enum {
@@ -168,6 +168,14 @@ struct zmesh_mod_host_api {
 	 * modules that answer OEM policy queries. NULL: no gate, everyone.
 	 */
 	bool (*peer_admitted)(void *host_ctx, const uint8_t src_mac[6]);
+
+	/* ABI v3: vendor-neutral controller send callbacks for modules that
+	 * implement a vendor-specific 0x0007 registration sequence. */
+	int (*send_autocfg_resp)(void *host_ctx, const uint8_t dst_mac[6],
+				 uint16_t mid, uint8_t band, bool include_ext);
+	int (*send_ctrl_topo_resp)(void *host_ctx, const uint8_t dst_mac[6],
+				   uint16_t mid, bool include_ext);
+	int (*send_topo_query)(void *host_ctx, const uint8_t dst_mac[6]);
 };
 
 /*
@@ -195,6 +203,8 @@ static inline void zmesh_host_band_cred(const struct zmesh_mod_host_api *host,
 	    ((host->akm_mask_5g != 0U ? host->akm_mask_5g : host->akm_mask) & 0x04U) != 0U)
 		*passphrase = "";
 }
+
+struct zmesh_wsc_session;
 
 struct zmesh_proto_ops {
 	/*
@@ -235,6 +245,17 @@ struct zmesh_proto_ops {
 	zmesh_err_t (*exec_action)(const struct zmesh_mod_host_api *host,
 				   struct zmesh_node_ir *target,
 				   const struct zmesh_action_ir *act);
+
+	/* Optional vendor identification hook (ABI v3). Called when a node is
+	 * seen via WSC M1 / device info; return >0 when the module recognized
+	 * and filled target->proto_id/vendor/model/profile_id. */
+	int (*identify_node)(struct zmesh_node_ir *target,
+			     const char *peer_vendor, const char *peer_model);
+
+	/* Optional WSC M2 preparation hook (ABI v3). The module fills
+	 * sess->m2_ov with vendor-specific WSC M2 overrides. */
+	zmesh_err_t (*prepare_m2)(const struct zmesh_node_ir *target,
+				  struct zmesh_wsc_session *sess);
 };
 
 struct zmesh_mod_desc {

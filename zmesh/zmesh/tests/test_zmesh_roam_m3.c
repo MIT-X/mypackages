@@ -161,44 +161,46 @@ static void test_m3_r2_q4_ewma_glitch_immunity_and_adaptive_poll(void)
 	assert(zmeshd_roam_smoothed_dbm(e) == -65);
 	assert(zmeshd_roam_calc_node_poll_ms(&eng, 0U, al, -78, -72) == ZMESH_ROAM_POLL_STEADY_MS);
 
-	/* Advance past 8s grace (t=10000ms), inject SINGLE -72 dBm body-shadowing dip (<8 dB drop -> 3/8 EWMA) */
+	/* Advance past 8s grace (t=10000ms), inject SINGLE -72 dBm body-shadowing dip
+	 * (weak-zone instant tracking follows -72 immediately, but 1 sample must not trigger roam) */
 	cli.signal_dbm = -72;
 	e = zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 10000ULL);
-	assert(zmeshd_roam_smoothed_dbm(e) == -68); /* (5*-65 + 3*-72)/8 = -67.625 -> -68 dBm */
+	assert(zmeshd_roam_smoothed_dbm(e) == -72);
 	assert(e->consecutive_weak_samples == 1U);
 	/* M3-R2 HARD COUNTER-PROOF: MUST NOT trigger weak roam on single mild transient dip! */
-	assert(!zmeshd_roam_is_sta_weak_ready(e, -78, -72, 10000ULL));
+	assert(!zmeshd_roam_is_sta_weak_ready(&eng, e, -78, -72, 10000ULL));
 	/* At -68 dBm (<= -72 + 6 dB = -66 dB!), node enters fast edge polling! */
 	assert(zmeshd_roam_calc_node_poll_ms(&eng, 0U, al, -78, -72) == ZMESH_ROAM_POLL_FAST_MS);
 
-	/* Recovery sample -59 dBm resets consecutive_weak_samples -> back to steady polling */
+	/* Recovery samples -59 dBm reset consecutive_weak_samples & climb above edge zone -> steady polling */
 	cli.signal_dbm = -59;
 	(void)zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 11500ULL);
 	assert(e->consecutive_weak_samples == 0U);
+	(void)zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 12000ULL);
 	assert(zmeshd_roam_calc_node_poll_ms(&eng, 0U, al, -78, -72) == ZMESH_ROAM_POLL_STEADY_MS);
 
 	/* Genuine gradual walk-away: 3 consecutive weak samples cross -72 dBm and arm weak_ready */
 	cli.signal_dbm = -72;
 	(void)zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 13000ULL);
-	assert(!zmeshd_roam_is_sta_weak_ready(e, -78, -72, 13000ULL));
+	assert(!zmeshd_roam_is_sta_weak_ready(&eng, e, -78, -72, 13000ULL));
 	cli.signal_dbm = -74;
 	(void)zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 14500ULL);
 	cli.signal_dbm = -77;
 	(void)zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 16000ULL);
 	assert(e->consecutive_weak_samples == 3U);
 	assert(zmeshd_roam_smoothed_dbm(e) <= -72);
-	assert(zmeshd_roam_is_sta_weak_ready(e, -78, -72, 16000ULL));
+	assert(zmeshd_roam_is_sta_weak_ready(&eng, e, -78, -72, 16000ULL));
 
-	/* Fast-walk steep cliff plunge (>= 8 dB drop into <= thr - 6 dB): 7/8 tracking & immediate 1-sample ready */
+	/* Fast-walk steep cliff plunge (>= 8 dB drop into <= thr - 6 dB): immediate weak-zone tracking & 1-sample ready */
 	memcpy(cli.mac, sta2, 6U);
 	cli.signal_dbm = -60;
 	e2 = zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 1000ULL);
 	assert(e2 != NULL);
 	cli.signal_dbm = -82;
 	e2 = zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 10000ULL);
-	assert(zmeshd_roam_smoothed_dbm(e2) == -79); /* (1*-60 + 7*-82)/8 = -79.25 -> -79 dBm */
+	assert(zmeshd_roam_smoothed_dbm(e2) == -82);
 	assert(e2->consecutive_weak_samples == 1U);
-	assert(zmeshd_roam_is_sta_weak_ready(e2, -78, -72, 10000ULL));
+	assert(zmeshd_roam_is_sta_weak_ready(&eng, e2, -78, -72, 10000ULL));
 
 	/* PS Doze +3 dB compensation: idle phone (tx=6, rx=6) lowers -72 threshold to -75 dBm */
 	e->tx_mbps = 6U;
@@ -229,7 +231,7 @@ static void test_m3_r3_iot_wired_and_mlo_exemptions(void)
 	(void)snprintf(cli.band, sizeof(cli.band), "2.4G");
 	cli.signal_dbm = -48;
 	e_iot = zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 1000ULL);
-	assert(!zmeshd_roam_can_band_steer_up(e_iot, "zmesh_ext", 20000ULL));
+	assert(!zmeshd_roam_can_band_steer_up(&eng, e_iot, "zmesh_ext", 20000ULL));
 
 	/* 2. Sub-router LAN wired NAS -> FORBIDDEN! */
 	memset(&cli, 0, sizeof(cli));
@@ -238,8 +240,8 @@ static void test_m3_r3_iot_wired_and_mlo_exemptions(void)
 	(void)snprintf(cli.band, sizeof(cli.band), "LAN");
 	cli.source_bit = ZMESH_CLI_SRC_OEM_WIRED;
 	e_nas = zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 1000ULL);
-	assert(!zmeshd_roam_can_band_steer_up(e_nas, "zte_oem", 20000ULL));
-	assert(!zmeshd_roam_is_sta_weak_ready(e_nas, -78, -72, 20000ULL));
+	assert(!zmeshd_roam_can_band_steer_up(&eng, e_nas, "zte_oem", 20000ULL));
+	assert(!zmeshd_roam_is_sta_weak_ready(&eng, e_nas, -78, -72, 20000ULL));
 
 	/* 3. Wi-Fi 7 MLO phone concurrently associated on 5G + 2.4G of SAME node -> FORBIDDEN! */
 	memset(&cli, 0, sizeof(cli));
@@ -254,7 +256,7 @@ static void test_m3_r3_iot_wired_and_mlo_exemptions(void)
 	cli.signal_dbm = -48;
 	e_mlo = zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 1200ULL);
 	assert(e_mlo->is_mlo_active);
-	assert(!zmeshd_roam_can_band_steer_up(e_mlo, "zmesh_ext", 20000ULL));
+	assert(!zmeshd_roam_can_band_steer_up(&eng, e_mlo, "zmesh_ext", 20000ULL));
 
 	/* 4. Positive control: Dual-band phone that left 5G earlier and now sits on 2.4G at -52 dBm */
 	memset(&cli, 0, sizeof(cli));
@@ -271,10 +273,10 @@ static void test_m3_r3_iot_wired_and_mlo_exemptions(void)
 	e_dual = zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 10000ULL);
 	assert(!e_dual->is_mlo_active);
 	assert((e_dual->cap_flags & ZMESH_STA_CAP_DUAL_BAND) != 0U);
-	assert(zmeshd_roam_can_band_steer_up(e_dual, "zmesh_ext", 20000ULL));
+	assert(zmeshd_roam_can_band_steer_up(&eng, e_dual, "zmesh_ext", 20000ULL));
 	/* Native local-bsd platforms (tplink_tpds / aimesh) still skipped per R-RM052 */
-	assert(!zmeshd_roam_can_band_steer_up(e_dual, "tplink_tpds", 20000ULL));
-	assert(!zmeshd_roam_can_band_steer_up(e_dual, "aimesh", 20000ULL));
+	assert(!zmeshd_roam_can_band_steer_up(&eng, e_dual, "tplink_tpds", 20000ULL));
+	assert(!zmeshd_roam_can_band_steer_up(&eng, e_dual, "aimesh", 20000ULL));
 }
 
 /* Stock ZTE slave: media type 0x0108 without a channel, band names as RUIDs */

@@ -9,7 +9,8 @@ import {
 	format_wan_label,
 	resolve_wans,
 	collect_router_ips,
-	sample_wan_counters
+	sample_wan_counters,
+	pick_wan_counter
 } from '../packages/maofan-data/root/usr/share/maofan/wan.uc';
 
 function assert(cond, msg) {
@@ -223,5 +224,48 @@ for (let cv in ['auto', 'wan']) {
 	assert_eq(r_mh.total_count, 1, 'modem helper excluded for ' + cv);
 	assert_eq(r_mh.signature, 'wan', 'only real pppoe wan selected for ' + cv);
 }
+
+// 17. pick_wan_counter (PR #100 / #93 / #59 / #89): hardware/software flow offload can bypass
+// either counter tree, so the larger accumulated total must win without flip-flopping on ties.
+let ax6 = pick_wan_counter(
+	{ dev: 'eth0', rx: 25958642, tx: 2842864 },
+	{ dev: 'pppoe-wan', rx: 3694, tx: 2694836 }
+);
+assert_eq(ax6.dev, 'eth0', '#59 Redmi AX6 keeps the physical WAN counter');
+
+let an7581 = pick_wan_counter(
+	{ dev: 'pon0', rx: 702851198, tx: 251532848 },
+	{ dev: 'pppoe-wan', rx: 126802390396, tx: 1491829530 }
+);
+assert_eq(an7581.dev, 'pppoe-wan', '#93 AN7581 XG-PON switches to the pppoe-wan counter');
+
+let x86_vlan = pick_wan_counter(
+	{ dev: 'pppoe-wan', rx: 16000, tx: 116600000 },
+	{ dev: 'eth0.2', rx: 556600000, tx: 116600000 }
+);
+assert_eq(x86_vlan.dev, 'eth0.2', '#89 x86 software offload switches to exclusive VLAN L2 counter');
+
+assert_eq(pick_wan_counter({ dev: 'eth0', rx: 10, tx: 5 }, null).dev, 'eth0', 'null alt keeps selection');
+assert_eq(pick_wan_counter({ dev: 'eth0', rx: 10, tx: 5 }, { dev: 'pppoe-wan', rx: null, tx: 1 }).dev, 'eth0', 'unreadable alt keeps selection');
+assert_eq(pick_wan_counter(null, { dev: 'pppoe-wan', rx: 7, tx: 3 }).dev, 'pppoe-wan', 'selection falls back to alt');
+assert_eq(pick_wan_counter({ dev: 'eth0', rx: 100, tx: 100 }, { dev: 'pppoe-wan', rx: 100, tx: 100 }).dev, 'eth0', 'tie keeps selection');
+
+// 18. Unplugged physical WAN port (NO-CARRIER) hidden in auto mode when backup uplink is online (#60)
+let cpe_dump = [
+	{ interface: 'lan', up: true, l3_device: 'br-lan', device: 'br-lan', proto: 'static', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }] },
+	{ interface: 'wan', up: false, device: 'eth1', proto: 'dhcp' },
+	{ interface: 'wwan', up: true, l3_device: 'wwan0', device: 'wwan0', proto: 'qmi', metric: 20, 'ipv4-address': [{ address: '10.10.0.2', mask: 24 }], route: [{ target: '0.0.0.0', mask: 0, nexthop: '10.10.0.1' }] }
+];
+let zones_cpe = [
+	{ name: 'lan', network: ['lan'] },
+	{ name: 'wan', network: ['wan', 'wwan'] }
+];
+let r_cpe_nocarrier = resolve_wans('auto', cpe_dump, zones_cpe, { carriers: { eth1: false } });
+assert_eq(r_cpe_nocarrier.total_count, 1, '#60 unplugged wan ignored when wwan is up');
+assert_eq(r_cpe_nocarrier.online_count, 1, '#60 no false partial-online state');
+assert_eq(r_cpe_nocarrier.signature, 'wwan', '#60 only active wwan selected');
+
+let r_cpe_carrier = resolve_wans('auto', cpe_dump, zones_cpe, { carriers: { eth1: true } });
+assert_eq(r_cpe_carrier.total_count, 2, '#60 plugged-in down wan still reported');
 
 print('ALL_WAN_UC_TESTS_PASSED\n');

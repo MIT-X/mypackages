@@ -16,7 +16,8 @@ PKG_CONFIG_DEPENDS:= \
 	CONFIG_ZMESH_BUILTIN_ZML2 \
 	CONFIG_ZMESH_BUILTIN_ZMESH_EXT \
 	CONFIG_ZMESH_BUILTIN_OWRT_UBUS \
-	CONFIG_ZMESH_BUILTIN_AIMESH
+	CONFIG_ZMESH_BUILTIN_AIMESH \
+	CONFIG_ZMESH_BUILTIN_XXEASYMESH
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -90,6 +91,10 @@ define Package/zmeshd-ir/config
 	config ZMESH_BUILTIN_AIMESH
 		bool "Builtin: Zero-Inject QMesh / ASUS AiMesh (OUI F8:32:E4, TCP/UDP 7788)"
 		default n
+
+	config ZMESH_BUILTIN_XXEASYMESH
+		bool "Builtin: XxEasyMesh original-firmware extension driver (H3C/Realtek)"
+		default y
 	endif
 	endif
 endef
@@ -138,6 +143,7 @@ $(eval $(call ZMeshModPackage,zml2,ZMesh Native L2 (ZML2),zml2))
 $(eval $(call ZMeshModPackage,zmesh-ext,Optional ZMesh-Ext v1 Bridge (WIP),zmesh_ext))
 $(eval $(call ZMeshModPackage,owrt-ubus,Zero-Inject QWRT / OpenWrt ubus-HTTP,owrt_ubus))
 $(eval $(call ZMeshModPackage,aimesh,Zero-Inject QMesh / ASUS AiMesh (F8:32:E4),aimesh))
+$(eval $(call ZMeshModPackage,xxeasymesh,XxEasyMesh Original-Firmware Extension Driver,xxeasymesh))
 
 TARGET_CPPFLAGS += -I$(PKG_BUILD_DIR)/include
 TARGET_CFLAGS += -std=gnu11 -Wall -Wextra -Werror -Os
@@ -181,6 +187,10 @@ ifneq ($(or $(CONFIG_ZMESH_BUILD_FULL),$(CONFIG_ZMESH_BUILTIN_AIMESH)),)
   BUILTIN_CFLAGS += -DZMESH_BUILTIN_MOD_AIMESH
   BUILTIN_SRCS += $(PKG_BUILD_DIR)/src/modules/proto_aimesh.c
 endif
+ifneq ($(or $(CONFIG_ZMESH_BUILD_FULL),$(CONFIG_ZMESH_BUILTIN_XXEASYMESH)),)
+  BUILTIN_CFLAGS += -DZMESH_BUILTIN_MOD_XXEASYMESH
+  BUILTIN_SRCS += $(PKG_BUILD_DIR)/src/modules/proto_xxeasymesh.c
+endif
 
 COMMON_SRCS := \
 	$(PKG_BUILD_DIR)/src/common/zmesh_common.c \
@@ -196,7 +206,7 @@ DAEMON_SRCS := \
 	$(PKG_BUILD_DIR)/src/daemon/zmeshd_roam.c \
 	$(PKG_BUILD_DIR)/src/daemon/zmeshd_main.c
 
-DYN_MODS := easymesh tplink_tpds zte_oem zml2 zmesh_ext owrt_ubus aimesh
+DYN_MODS := easymesh tplink_tpds zte_oem zml2 zmesh_ext owrt_ubus aimesh xxeasymesh
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
@@ -252,8 +262,16 @@ define Package/zmeshd/install
 	$(INSTALL_BIN) ./files/50-zmesh-wps $(1)/etc/hotplug.d/button/50-zmesh-wps
 	$(INSTALL_BIN) ./files/90-zmesh-migrate $(1)/etc/uci-defaults/90-zmesh-migrate
 	$(INSTALL_BIN) ./files/sync-local-wifi.uc $(1)/usr/libexec/zmesh/sync-local-wifi
+	$(INSTALL_BIN) ./files/agent-net-setup $(1)/usr/libexec/zmesh/agent-net-setup
+	$(INSTALL_BIN) ./files/agent-net-restore $(1)/usr/libexec/zmesh/agent-net-restore
 	$(INSTALL_BIN) ./files/10-bridge-fdb.sh $(1)/usr/libexec/zmesh/hooks.d/roam.d/10-bridge-fdb.sh
 	$(INSTALL_DATA) ./files/zmeshd.keep $(1)/lib/upgrade/keep.d/zmeshd
+endef
+
+define Package/zmeshd/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || [ ! -x /etc/init.d/zmeshd ] || /etc/init.d/zmeshd enable
+exit 0
 endef
 
 define Package/zmesh-ctl/install
@@ -271,3 +289,4 @@ $(eval $(call BuildPackage,zmesh-mod-zml2))
 $(eval $(call BuildPackage,zmesh-mod-zmesh-ext))
 $(eval $(call BuildPackage,zmesh-mod-owrt-ubus))
 $(eval $(call BuildPackage,zmesh-mod-aimesh))
+$(eval $(call BuildPackage,zmesh-mod-xxeasymesh))

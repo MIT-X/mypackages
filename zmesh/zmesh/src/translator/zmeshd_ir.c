@@ -23,8 +23,8 @@
 /* Compile-time ABI v1 size lock on LP64 / AArch64 targets */
 _Static_assert(sizeof(void *) != 8U || sizeof(struct zmesh_mod_desc) == 72U,
 	       "ABI v1 struct zmesh_mod_desc size changed from 72 bytes");
-_Static_assert(sizeof(void *) != 8U || sizeof(struct zmesh_proto_ops) == 56U,
-	       "ABI v1 struct zmesh_proto_ops size changed from 56 bytes");
+_Static_assert(sizeof(void *) != 8U || sizeof(struct zmesh_proto_ops) == 72U,
+	       "ABI v3 struct zmesh_proto_ops size changed from 72 bytes");
 
 static bool ends_with(const char *str, const char *suffix)
 {
@@ -551,6 +551,53 @@ zmesh_err_t zmeshd_ir_exec_action(struct zmeshd_ir_ctx *ctx,
 	}
 
 	return ZMESH_ERR_UNSUPPORTED;
+}
+
+int zmeshd_ir_identify_node(struct zmeshd_ir_ctx *ctx,
+			    struct zmesh_node_ir *target,
+			    const char *peer_vendor, const char *peer_model)
+{
+	size_t i;
+
+	if (!ctx || !target)
+		return 0;
+	for (i = 0U; i < ctx->module_count; ++i) {
+		struct zmeshd_ir_mod_entry *e = &ctx->modules[i];
+		int rc;
+
+		if (!e->enabled || !e->desc || !e->desc->proto_ops ||
+		    !e->desc->proto_ops->identify_node)
+			continue;
+		rc = e->desc->proto_ops->identify_node(target, peer_vendor, peer_model);
+		if (rc > 0)
+			return rc;
+	}
+	return 0;
+}
+
+zmesh_err_t zmeshd_ir_prepare_m2(struct zmeshd_ir_ctx *ctx,
+				 const struct zmesh_node_ir *target,
+				 struct zmesh_wsc_session *sess)
+{
+	size_t i;
+
+	if (!ctx || !target || !sess)
+		return ZMESH_ERR_INVAL;
+	for (i = 0U; i < ctx->module_count; ++i) {
+		struct zmeshd_ir_mod_entry *e = &ctx->modules[i];
+		zmesh_err_t rc;
+
+		if (!e->enabled || !e->desc || !e->desc->proto_ops ||
+		    !e->desc->proto_ops->prepare_m2)
+			continue;
+		if (target->proto_id[0] &&
+		    strcmp(target->proto_id, e->desc->id) != 0)
+			continue;
+		rc = e->desc->proto_ops->prepare_m2(target, sess);
+		if (rc == ZMESH_OK)
+			return ZMESH_OK;
+	}
+	return ZMESH_ERR_NOENT;
 }
 
 static size_t append_str(char *buf, size_t sz, size_t pos, const char *s)

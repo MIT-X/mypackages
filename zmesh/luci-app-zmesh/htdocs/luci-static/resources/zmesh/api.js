@@ -406,6 +406,8 @@ function backhaulLabel(bh) {
 		return _('MWDS Wireless');
 	if (bh === 'wds')
 		return _('WDS Wireless');
+	if (bh === 'local')
+		return _('Local');
 	return _('802.11s Wireless Backhaul');
 }
 
@@ -797,7 +799,7 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 			var wifiCnt = cliList.filter(function(c) { return c.conn_type !== 'wired' && c.conn_type !== 'lan'; }).length;
 			var lanCnt = cliList.filter(function(c) { return c.conn_type === 'lan'; }).length;
 			var wiredCnt = cliList.length - wifiCnt - lanCnt;
-			var titleTag = isRoot ? (n.role === 'master' ? _('[AC Controller]') : _('[Controller]')) : (isOnline ? '' : _('[Offline]'));
+			var titleTag = isRoot ? (n.role === 'master' ? _('[AC Controller]') : (n.role === 'agent' ? _('[Agent]') : _('[Controller]'))) : (isOnline ? '' : _('[Offline]'));
 			var titlePrefix = titleTag ? (titleTag + ' ') : '';
 			var titleStr = truncPx(titlePrefix + (n.alias || n.hostname || n.node_id), 182, 13);
 			var oemRealName = (n.proto && isOemStockProto(n.proto)) ?
@@ -816,6 +818,10 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 			} else if (isOnline) {
 				if (n.role === 'master') {
 					bottomText = cliList.length ? _('Standalone AC · LAN clients: %d').format(cliList.length) : _('Standalone AC Mode (local Wi-Fi independent)');
+				} else if (n.role === 'controller') {
+					bottomText = _('Main Controller') + (n.backhaul_type ? (' · ' + backhaulLabel(n.backhaul_type)) : '');
+				} else if (n.profile_id === 'local_agent') {
+					bottomText = _('Uplink: %s · Clients: %d').format(n.backhaul_port || backhaulLabel(n.backhaul_type), cliList.length);
 				} else if (wifiCnt > 0 && (wiredCnt + lanCnt) > 0) {
 					bottomText = (lanCnt > 0 ? _('Wireless %d · LAN %d') : _('Wireless %d · Wired %d')).format(wifiCnt, wiredCnt + lanCnt);
 				} else {
@@ -1036,10 +1042,10 @@ function renderClientBandPills(c) {
 	} else if (c.conn_type === 'lan') {
 		out.push(pill('muted', (_('LAN · via') + ' ') + (c.ifname || 'br-lan')));
 	} else {
-		var b = c.band || '5G';
-		var tone = (b === 'MLO' || b === '6G') ? 'purple' : ((b === '2.4G') ? 'cyan' : 'accent');
+		var b = c.band || '';
+		var tone = !b ? 'muted' : ((b === 'MLO' || b === '6G') ? 'purple' : ((b === '2.4G') ? 'cyan' : 'accent'));
 		var gen = (c.wifi_gen >= 4 && c.wifi_gen <= 7) ? (' · Wi-Fi ' + c.wifi_gen) : '';
-		out.push(pill(tone, (b || 'Wi-Fi') + gen));
+		out.push(pill(tone, (b || _('Unknown')) + gen));
 		if (c.vap_role === 'guest')
 			out.push(pill('warn', _('Guest')));
 		else if (c.vap_role === 'iot')

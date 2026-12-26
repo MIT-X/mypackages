@@ -835,7 +835,7 @@ static void test_m4_r3_r4_backoff_hysteresis_and_killswitch(void)
 	assert(st->roam.soft_btm_sent == 1U && st->roam.hard_btm_sent == 0U);
 	assert(count_l2_to(al_n1, ZMESH_CMDU_CLIENT_STEER_REQ) == 1U);
 
-	/* Reject #1 via real 0x8015 (TLV 0x9E) status_code=1 -> 45s backoff */
+	/* Reject #1 via real 0x8015 (TLV 0x9E) status_code=1 -> 1x base (10s) backoff */
 	memset(&bev, 0, sizeof(bev));
 	memcpy(bev.src_bssid, bss_n1, 6U);
 	memcpy(bev.sta_mac, sta_stub, 6U);
@@ -843,31 +843,31 @@ static void test_m4_r3_r4_backoff_hysteresis_and_killswitch(void)
 	assert(zmesh_1905_build_btm_report(cmdu, sizeof(cmdu), &clen, 1U, &bev) == ZMESH_OK);
 	assert(process_rx_cmdu(st, al_n1, ctrl_mac, ZMESH_ETH_P_1905, cmdu, clen, NULL) == ZMESH_OK);
 	/* Re-stamp simulated clock t because process_rx_cmdu uses wall mono_ms */
-	zmeshd_roam_find_sta(&st->roam, sta_stub)->cooldown_until_ms = t + 45000ULL;
+	zmeshd_roam_find_sta(&st->roam, sta_stub)->cooldown_until_ms = t + 10000ULL;
 
-	zmeshd_run_roam_arbitrator_tick(st, t + 10000ULL);
-	zmeshd_run_roam_arbitrator_tick(st, t + 44900ULL);
-	assert(st->roam.soft_btm_sent == 1U); /* Strictly 0 retries inside <45s window! */
+	zmeshd_run_roam_arbitrator_tick(st, t + 5000ULL);
+	zmeshd_run_roam_arbitrator_tick(st, t + 9900ULL);
+	assert(st->roam.soft_btm_sent == 1U); /* Strictly 0 retries inside <10s window! */
 
-	t += 45000ULL;
+	t += 10000ULL;
 	zmeshd_run_roam_arbitrator_tick(st, t);
-	assert(st->roam.soft_btm_sent == 2U); /* Retry #2 at 45s */
+	assert(st->roam.soft_btm_sent == 2U); /* Retry #2 at 10s */
 
-	/* Reject #2 -> 120s backoff */
+	/* Reject #2 -> 3x base (30s) backoff */
+	zmeshd_roam_on_btm_report(&st->roam, sta_stub, 1U, NULL, t);
+	zmeshd_run_roam_arbitrator_tick(st, t + 15000ULL);
+	zmeshd_run_roam_arbitrator_tick(st, t + 29900ULL);
+	assert(st->roam.soft_btm_sent == 2U); /* Strictly 0 retries inside <30s window! */
+
+	t += 30000ULL;
+	zmeshd_run_roam_arbitrator_tick(st, t);
+	assert(st->roam.soft_btm_sent == 3U); /* Retry #3 at 30s */
+
+	/* Reject #3 -> 12x base (120s) backoff */
 	zmeshd_roam_on_btm_report(&st->roam, sta_stub, 1U, NULL, t);
 	zmeshd_run_roam_arbitrator_tick(st, t + 60000ULL);
 	zmeshd_run_roam_arbitrator_tick(st, t + 119900ULL);
-	assert(st->roam.soft_btm_sent == 2U); /* Strictly 0 retries inside <120s window! */
-
-	t += 120000ULL;
-	zmeshd_run_roam_arbitrator_tick(st, t);
-	assert(st->roam.soft_btm_sent == 3U); /* Retry #3 at 120s */
-
-	/* Reject #3 -> 1800s (30m) backoff */
-	zmeshd_roam_on_btm_report(&st->roam, sta_stub, 1U, NULL, t);
-	zmeshd_run_roam_arbitrator_tick(st, t + 300000ULL);
-	zmeshd_run_roam_arbitrator_tick(st, t + 1799000ULL);
-	assert(st->roam.soft_btm_sent == 3U); /* Strictly 0 retries inside <1800s window! */
+	assert(st->roam.soft_btm_sent == 3U); /* Strictly 0 retries inside <120s window! */
 
 	/* Signal recovers to -58 dBm -> exponential backoff immediately cleared! */
 	cli.signal_dbm = -55;
@@ -897,10 +897,11 @@ static void test_m4_r3_r4_backoff_hysteresis_and_killswitch(void)
 	(void)zmeshd_roam_observe_sta(&st->roam, al_n1, 0, &cli, -76, -72, t + 11000ULL);
 	zmeshd_run_roam_arbitrator_tick(st, t + 11000ULL);
 	assert(st->roam.hard_btm_sent == 1U);
-	/* Put sta_stub into cooldown so remaining tests isolate midpoint & bucket STAs */
+	/* Put sta_stub into long cooldown so remaining tests isolate midpoint & bucket STAs */
 	zmeshd_roam_on_btm_report(&st->roam, sta_stub, 1U, NULL, t + 12000ULL);
 	zmeshd_roam_on_btm_report(&st->roam, sta_stub, 1U, NULL, t + 12100ULL);
 	zmeshd_roam_on_btm_report(&st->roam, sta_stub, 1U, NULL, t + 12200ULL);
+	zmeshd_roam_find_sta(&st->roam, sta_stub)->cooldown_until_ms = t + 1800000ULL;
 
 	/* 2. M4-R4a: Midpoint dwell (-70 dBm vs -68 dBm, diff < 8 dB) for 600s -> 0 steers! */
 	t += 20000ULL;

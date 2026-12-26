@@ -601,8 +601,8 @@ msgstr "分钟后自动关闭。"
 msgid "This device is in Managed Agent mode; Wi-Fi and roaming policies are synced by controller ("
 msgstr "本机当前为受管子节点模式，无线配置与漫游策略由主路由（"
 
-msgid "). Hold the physical WPS button for ≥8s or click the button on the right to unbind and restore 192.168.1.1."
-msgstr "）统一下发。长按机身 WPS 键 ≥8 秒或点击右侧按钮可解绑并恢复 192.168.1.1。"
+msgid "). Click the button on the right to unbind and restore standalone router configuration."
+msgstr "）统一下发。点击右侧按钮可解绑并恢复独立路由配置。"
 
 msgid "Mesh is not yet active on this device (silent by default to prevent accidental binding). For a primary gateway without a physical WPS button, click “Start as Controller & Pair”, then press the Mesh / WPS button on the vendor agent; to join as an agent, click “Join Controller as Agent”."
 msgstr "当前设备尚未激活 Mesh（默认静默防误绑）：无物理 WPS 键的主网关可直接点“作为母路由开启并配对”，再去按原厂子路由的易展 / Mesh / WPS 键；若本机当子路由则点“作为子路由接入”。"
@@ -2007,3 +2007,88 @@ msgstr "NPU 零 CPU 无线硬件卸载（已修改，待重启生效）"
 
 msgid "Settings saved. Reboot required for mt7915e WOE offload change to take effect."
 msgstr "高级配置已保存。mt7915e WOE 硬件卸载开关变更需重启后生效。"
+
+msgid "Main Controller"
+msgstr "主节点"
+
+msgid "Cannot reach node /ubus (HTTP 80): plug uplink into sub-router LAN port or allow HTTP/ubus on WAN"
+msgstr "无法访问节点 /ubus（HTTP 80）：请将上联线接入子路由 LAN 口，或在 WAN 侧放行 HTTP/ubus"
+
+msgid "ubus Unreachable"
+msgstr "ubus 不可达"
+
+msgid "Migrations"
+msgstr "迁移"
+
+msgid "Dedup"
+msgstr "去重"
+
+msgid "Controller rejected this agent (pairing window closed). Open pairing on the controller (Start Pairing / pair start) and retry."
+msgstr "主控拒绝了该子节点的入网请求（配对窗口已关闭）。请在主控端开启配对（开始配对 / pair start）后重试。"
+
+msgid "from controller"
+msgstr "由主控下发"
+
+msgid "Agent mode shows only this node and its controller; open the controller Web UI for the full cluster topology"
+msgstr "子节点模式仅显示本机与主控关系；完整集群拓扑请打开主控 Web 界面查看"
+
+msgid "Save"
+msgstr "保存"
+
+msgid "Saved; wireless settings are delivered by the controller"
+msgstr "已保存；子节点无线配置由主控下发"
+
+msgid "Currently in Agent mode; the Wi-Fi values below are delivered by the controller (read-only). To switch to Controller, change “Node Role” and save."
+msgstr "当前处于子节点模式，下方 Wi-Fi 配置由主控下发（只读）；如需切换为主路由，请修改“节点角色”后保存。"
+
+msgid "Local"
+msgstr "本机"
+
+msgid "[Agent]"
+msgstr "[子节点]"
+
+msgid "Uplink: %s · Clients: %d"
+msgstr "上联: %s · 终端: %d"
+
+msgid "Post-Association Roam Grace (ms)"
+msgstr "关联后漫游宽限期 (ms)"
+
+msgid "Post-BTM Accept Lock (ms)"
+msgstr "BTM 接受后锁定时间 (ms)"
+
+msgid "Weak-Signal Confirm Samples"
+msgstr "弱信号确认样本数"
+
+msgid "Enable Post-Roam Cooldown"
+msgstr "启用漫游后冷却"
+
+msgid "Lock steering for the cooldown seconds after an accepted roam (anti-ping-pong)"
+msgstr "漫游被接受后按冷却秒数锁定引导（防乒乓）"
+
+msgid "Post-Roam Cooldown (seconds)"
+msgstr "漫游后冷却时间（秒）"
+
+msgid "Anti-Ping-Pong Protection"
+msgstr "防乒乓保护"
+
+msgid "Block bouncing straight back to the previous node unless signal is <= -80 dBm"
+msgstr "除非信号 ≤ -80 dBm，否则阻止立即切回上一节点"
+
+msgid "Anti-Ping-Pong Window (ms)"
+msgstr "防乒乓保护时间窗口 (ms)"
+
+msgid "Anti-Ping-Pong Release RSSI (dBm)"
+msgstr "防乒乓放行信号阈值 (dBm)"
+
+msgid "BTM Reject Retry Backoff (ms)"
+msgstr "BTM 拒绝后重试间隔 (ms)"
+
+msgid "This band channel cannot be changed by the vendor firmware"
+msgstr "该频段信道无法通过原厂固件修改"
+
+
+msgid "XxEasyMesh (Xx Protocol Extensions)"
+msgstr "XxEasyMesh（Xx协议扩展）"
+
+msgid "Independent original-firmware extension driver: H3C HL202-DU MTK Turnkey M2/registration, Realtek TYFCA1 explicit 0x8B channel sync, 0x8006 radio actions; future vendor protocols live here"
+msgstr "独立原厂扩展驱动：H3C HL202-DU MTK Turnkey M2/注册流程、Realtek TYFCA1 显式 0x8B 信道同步、0x8006 射频操作；后续原厂协议统一放这里"

@@ -31,6 +31,9 @@ void zmeshd_ir_register_builtins(struct zmeshd_ir_ctx *ctx)
 #ifdef ZMESH_BUILTIN_MOD_AIMESH
 	(void)zmeshd_ir_register_builtin(ctx, zmesh_mod_aimesh_desc());
 #endif
+#ifdef ZMESH_BUILTIN_MOD_XXEASYMESH
+	(void)zmeshd_ir_register_builtin(ctx, zmesh_mod_xxeasymesh_desc());
+#endif
 }
 
 bool zmeshd_ir_has_capability(const struct zmeshd_ir_ctx *ctx, uint32_t cap_bit)

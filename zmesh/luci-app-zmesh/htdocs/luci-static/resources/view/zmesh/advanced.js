@@ -68,6 +68,21 @@ return view.extend({
 		var roamHystIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '2', 'max': '25', 'value': String(cfg.roam_hysteresis || 8), 'disabled': disAttr });
 		var rssi2gIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '-95', 'max': '-40', 'value': String(cfg.roam_rssi_2g || -78), 'disabled': disAttr });
 		var rssi5gIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '-95', 'max': '-40', 'value': String(cfg.roam_rssi_5g || cfg.rssi_steer_threshold || -74), 'disabled': disAttr });
+		var roamGraceIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '500', 'max': '60000', 'step': '100', 'value': String(cfg.roam_assoc_grace_ms || 8000), 'disabled': disAttr });
+		var roamLockIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '500', 'max': '600000', 'step': '100', 'value': String(cfg.roam_accept_lock_ms || 10000), 'disabled': disAttr });
+		var roamWeakIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '1', 'max': '10', 'value': String(cfg.roam_weak_samples || 2), 'disabled': disAttr });
+		var roamCooldownChk = E('input', { 'type': 'checkbox', 'checked': cfg.roam_cooldown_enable ? 'checked' : null, 'disabled': disAttr });
+		var roamCooldownIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '5', 'max': '3600', 'value': String(cfg.roam_cooldown || 45), 'disabled': (disAttr || !cfg.roam_cooldown_enable) ? 'disabled' : null });
+		roamCooldownChk.addEventListener('change', function() {
+			if (this.checked && !disAttr)
+				roamCooldownIn.removeAttribute('disabled');
+			else
+				roamCooldownIn.setAttribute('disabled', 'disabled');
+		});
+		var roamAntiPPChk = E('input', { 'type': 'checkbox', 'checked': cfg.roam_anti_pingpong !== false ? 'checked' : null, 'disabled': disAttr });
+		var roamAntiPPmsIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '5000', 'max': '600000', 'step': '1000', 'value': String(cfg.roam_anti_pingpong_ms || 60000), 'disabled': disAttr });
+		var roamAntiPPrssiIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '-95', 'max': '-40', 'value': String(cfg.roam_anti_pingpong_rssi || -80), 'disabled': disAttr });
+		var roamRejectBackoffIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '1000', 'max': '600000', 'step': '1000', 'value': String(cfg.roam_reject_backoff_ms || 10000), 'disabled': disAttr });
 		var roamForceChk = E('input', { 'type': 'checkbox', 'checked': cfg.roam_force ? 'checked' : null, 'disabled': disAttr });
 		var beaconIntIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '40', 'max': '1000', 'value': String(cfg.beacon_interval || 100), 'disabled': disAttr });
 
@@ -87,6 +102,7 @@ return view.extend({
 		var meshKeyIn = E('input', { 'class': 'zmesh-input', 'type': 'password', 'value': cfg.mesh_key || '', 'placeholder': _('8~63 character key; leave empty to keep current'), 'disabled': disAttr });
 		var meshRssiIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '-95', 'max': '-40', 'value': String(cfg.mesh_rssi_threshold || -78), 'disabled': disAttr });
 		var marketSignIn = E('input', { 'class': 'zmesh-input', 'value': cfg.market_sign || '8000', 'maxlength': '16', 'disabled': disAttr });
+		var zteAcdChk = E('input', { 'type': 'checkbox', 'checked': cfg.zte_acd !== false ? 'checked' : null, 'disabled': disAttr });
 		var meshV2Chk = E('input', { 'type': 'checkbox', 'checked': cfg.mesh_v2 ? 'checked' : null, 'disabled': disAttr });
 		var wpsGateChk = E('input', { 'type': 'checkbox', 'checked': cfg.wps_gate_1905 !== false ? 'checked' : null, 'disabled': disAttr });
 		var woeInfo = (cfg.woe && typeof cfg.woe === 'object') ? cfg.woe : { supported: false };
@@ -325,6 +341,15 @@ return view.extend({
 					roam_rssi_2g: Number(rssi2gIn.value),
 					roam_rssi_5g: Number(rssi5gIn.value),
 					rssi_steer_threshold: Number(rssi5gIn.value),
+					roam_assoc_grace_ms: Number(roamGraceIn.value),
+					roam_accept_lock_ms: Number(roamLockIn.value),
+					roam_weak_samples: Number(roamWeakIn.value),
+					roam_cooldown_enable: roamCooldownChk.checked,
+					roam_cooldown: Number(roamCooldownIn.value),
+					roam_anti_pingpong: roamAntiPPChk.checked,
+					roam_anti_pingpong_ms: Number(roamAntiPPmsIn.value),
+					roam_anti_pingpong_rssi: Number(roamAntiPPrssiIn.value),
+					roam_reject_backoff_ms: Number(roamRejectBackoffIn.value),
 					roam_force: roamForceChk.checked,
 					beacon_interval: Number(beaconIntIn.value),
 					backhaul_mode: bhModeSel.value,
@@ -334,6 +359,7 @@ return view.extend({
 					mesh_rssi_threshold: Number(meshRssiIn.value),
 					woe_hw_offload: woeInfo.supported ? woeChk.checked : undefined,
 					market_sign: marketSignIn.value,
+					zte_acd: zteAcdChk.checked,
 					mesh_v2: meshV2Chk.checked,
 					wps_gate_1905: wpsGateChk.checked,
 					acl_mode: aclModeSel.value,
@@ -507,6 +533,27 @@ return view.extend({
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Anti-Ping-Pong Hysteresis (dB)')), roamHystIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('2.4G Roaming Threshold (dBm)')), rssi2gIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('5G Roaming Threshold (dBm)')), rssi5gIn ]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Post-Association Roam Grace (ms)')), roamGraceIn ]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Post-BTM Accept Lock (ms)')), roamLockIn ]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Weak-Signal Confirm Samples')), roamWeakIn ]),
+					E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, _('Enable Post-Roam Cooldown')),
+						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+							roamCooldownChk,
+							(' ' + _('Lock steering for the cooldown seconds after an accepted roam (anti-ping-pong)'))
+						])
+					]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Post-Roam Cooldown (seconds)')), roamCooldownIn ]),
+					E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, _('Anti-Ping-Pong Protection')),
+						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+							roamAntiPPChk,
+							(' ' + _('Block bouncing straight back to the previous node unless signal is <= -80 dBm'))
+						])
+					]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Anti-Ping-Pong Window (ms)')), roamAntiPPmsIn ]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Anti-Ping-Pong Release RSSI (dBm)')), roamAntiPPrssiIn ]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('BTM Reject Retry Backoff (ms)')), roamRejectBackoffIn ]),
 					E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, _('Weak-Signal Force Kick')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
@@ -537,6 +584,7 @@ return view.extend({
 						])
 					]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('ZTE MarketSign')), marketSignIn ]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('ZTE OEM ACD Auto-Onboarding (zte_acd)')), zteAcdChk ]),
 					E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, _('Strict MarketSign Verification')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [

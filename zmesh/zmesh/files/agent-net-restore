@@ -1,0 +1,112 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Undo agent-net-setup: restore the pre-agent network/dhcp/firewall snapshot,
+# or (for older hand-configured agents without a snapshot) restore a standalone
+# 192.168.1.1 LAN with DHCP server and detach any bridged WAN port.
+set -u
+
+BRIDGE="br-lan"
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--bridge)
+			[ $# -ge 2 ] && BRIDGE="$2"
+			shift 2
+			;;
+		*)
+			shift
+			;;
+	esac
+done
+case "$BRIDGE" in
+	""|*[!A-Za-z0-9_.-]*) BRIDGE="br-lan" ;;
+esac
+
+BACKUP_DIR="/etc/zmesh-agent-net-backup"
+
+net_sections() {
+	uci show network 2>/dev/null | sed -n 's/^network\.\([^.]*\)=interface$/\1/p'
+}
+
+bridge_section() {
+	local sec name
+	for sec in $(uci show network 2>/dev/null | sed -n 's/^network\.\([^.]*\)=device$/\1/p'); do
+		name="$(uci -q get "network.$sec.name" 2>/dev/null || true)"
+		if [ "$name" = "$BRIDGE" ]; then
+			printf '%s\n' "$sec"
+			return 0
+		fi
+	done
+	return 1
+}
+
+wan_device() {
+	local sec dev
+	for sec in $(net_sections); do
+		case "$sec" in
+			wan*) ;;
+			*) continue ;;
+		esac
+		dev="$(uci -q get "network.$sec.device" 2>/dev/null || true)"
+		[ -n "$dev" ] || dev="$(uci -q get "network.$sec.ifname" 2>/dev/null || true)"
+		case "$dev" in
+			""|"$BRIDGE"|lo) continue ;;
+		esac
+		[ -e "/sys/class/net/$dev" ] || continue
+		[ -d "/sys/class/net/$dev/wireless" ] && continue
+		[ -d "/sys/class/net/$dev/bridge" ] && continue
+		printf '%s\n' "$dev"
+	done | awk '!seen[$0]++'
+}
+
+if [ -f "$BACKUP_DIR/network" ]; then
+	for f in network dhcp firewall; do
+		if [ -f "$BACKUP_DIR/$f" ]; then
+			cp -f "$BACKUP_DIR/$f" "/etc/config/.${f}.zmesh-tmp" && \
+				mv -f "/etc/config/.${f}.zmesh-tmp" "/etc/config/$f"
+		fi
+	done
+	rm -rf "$BACKUP_DIR"
+	logger -t zmesh-agent-net "restored pre-agent network snapshot"
+else
+	# Legacy fallback: detach any WAN physical port from the bridge, then
+	# restore a standalone 192.168.1.1 LAN with DHCP server.
+	BR_SEC="$(bridge_section || true)"
+	if [ -n "$BR_SEC" ]; then
+		for dev in $(wan_device); do
+			uci -q del_list "network.$BR_SEC.ports=$dev" 2>/dev/null || true
+		done
+	fi
+	if uci -q get network.lan >/dev/null 2>&1; then
+		uci set network.lan.proto=static
+		uci set network.lan.ipaddr=192.168.1.1
+		uci set network.lan.netmask=255.255.255.0
+	fi
+	# Exiting agent mode must not leave WAN/WAN6 disabled.
+	for sec in $(net_sections); do
+		case "$sec" in
+			wan*) ;;
+			*) continue ;;
+		esac
+		uci -q get "network.$sec" >/dev/null 2>&1 || continue
+		uci set "network.$sec.disabled=0"
+		uci set "network.$sec.auto=1"
+	done
+	if uci -q get dhcp.lan >/dev/null 2>&1; then
+		uci set dhcp.lan.ignore=0
+		uci set dhcp.lan.dhcpv4=server
+		uci set dhcp.lan.dhcpv6=server
+		uci set dhcp.lan.ra=server
+		uci set dhcp.lan.ndp=server
+	fi
+	uci commit network 2>/dev/null || true
+	uci commit dhcp 2>/dev/null || true
+	logger -t zmesh-agent-net "restored standalone LAN fallback"
+fi
+
+(
+	sleep 1
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+	/etc/init.d/network reload >/dev/null 2>&1 || true
+	/etc/init.d/firewall reload >/dev/null 2>&1 || true
+) >/dev/null 2>&1 </dev/null &
+exit 0

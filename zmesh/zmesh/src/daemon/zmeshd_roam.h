@@ -27,6 +27,8 @@ extern "C" {
 #define ZMESH_ROAM_ACCEPT_LOCK_MS    10000ULL
 #define ZMESH_ROAM_INFLIGHT_WAIT_MS  12000ULL
 #define ZMESH_ROAM_HARD_DWELL_MS     6000ULL
+#define ZMESH_ROAM_ANTI_PINGPONG_MS  120000ULL
+#define ZMESH_ROAM_ANTI_PINGPONG_RSSI_DBM -80
 #define ZMESH_ROAM_BACKOFF_1_MS      45000ULL
 #define ZMESH_ROAM_BACKOFF_2_MS      120000ULL
 #define ZMESH_ROAM_BACKOFF_3_MS      1800000ULL
@@ -70,6 +72,9 @@ struct zmesh_sta_track_entry {
 	bool     btm_was_hard;
 	uint64_t btm_sent_ms;
 	uint8_t  btm_target_bssid[6];
+	/* Anti-ping-pong: previous owner before the latest cross-node roam */
+	uint8_t  prev_owner_al[6];
+	uint64_t prev_owner_ms;
 };
 
 struct zmesh_node_tel_sched {
@@ -131,6 +136,17 @@ struct zmeshd_roam_engine {
 	struct zmesh_roam_steer_plan plan_scratch[ZMESH_ROAM_MAX_PLANS_TICK];
 
 	/* Per-500ms token bucket (max 2 global, max 1 per source slot) */
+	/* Configurable roam timing (0 -> compile-time defaults) */
+	uint32_t                     assoc_grace_ms;
+	uint32_t                     accept_lock_ms;
+	uint32_t                     cooldown_ms;
+	uint32_t                     anti_pingpong_ms;
+	int8_t                       anti_pingpong_rssi;
+	uint32_t                     reject_backoff_ms;
+	uint8_t                      weak_samples;
+	bool                         cooldown_enable;
+	bool                         anti_pingpong;
+
 	uint64_t                     bucket_window_ms;
 	uint8_t                      bucket_global_used;
 	uint8_t                      bucket_slot_used[ZMESH_ROAM_ADJ_SLOTS];
@@ -149,6 +165,12 @@ struct zmeshd_roam_engine {
 };
 
 void zmeshd_roam_init(struct zmeshd_roam_engine *eng);
+void zmeshd_roam_set_timing(struct zmeshd_roam_engine *eng,
+			    uint32_t assoc_grace_ms, uint32_t accept_lock_ms,
+			    uint8_t weak_samples, bool cooldown_enable,
+			    uint32_t cooldown_sec, bool anti_pingpong,
+			    uint32_t anti_pingpong_ms, int8_t anti_pingpong_rssi,
+			    uint32_t reject_backoff_ms);
 
 struct zmesh_sta_track_entry *
 zmeshd_roam_find_sta(struct zmeshd_roam_engine *eng, const uint8_t sta_mac[6]);
@@ -193,12 +215,14 @@ int8_t zmeshd_roam_effective_weak_thr(const struct zmesh_sta_track_entry *e,
 				      int8_t thr_2g_dbm, int8_t thr_5g_dbm);
 
 /* True iff STA is genuinely weak (smoothed <= thr AND consecutive_weak_samples >= 2 AND past 8s grace) */
-bool zmeshd_roam_is_sta_weak_ready(const struct zmesh_sta_track_entry *e,
+bool zmeshd_roam_is_sta_weak_ready(const struct zmeshd_roam_engine *eng,
+				   const struct zmesh_sta_track_entry *e,
 				   int8_t thr_2g_dbm, int8_t thr_5g_dbm,
 				   uint64_t now_ms);
 
 /* True iff a 2.4G STA is eligible for same-node 2.4G -> 5G upward band steering (M3-R3) */
-bool zmeshd_roam_can_band_steer_up(const struct zmesh_sta_track_entry *e,
+bool zmeshd_roam_can_band_steer_up(const struct zmeshd_roam_engine *eng,
+				   const struct zmesh_sta_track_entry *e,
 				   const char *node_proto_id,
 				   uint64_t now_ms);
 
@@ -241,7 +265,8 @@ int16_t zmeshd_roam_score_bss(const struct zmeshd_roam_engine *eng,
 			      uint8_t src_slot,
 			      int8_t cur_rssi_dbm,
 			      bool is_current_bss,
-			      const struct zmesh_roam_cand_bss *cand);
+			      const struct zmesh_roam_cand_bss *cand,
+			      int8_t cross_baseline_dbm);
 
 /*
  * M4: Multi-factor anti-ping-pong arbitrator & per-500ms token bucket (max 2 global,
