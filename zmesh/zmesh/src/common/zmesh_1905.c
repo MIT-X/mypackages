@@ -1056,7 +1056,11 @@ static size_t build_zte_dev_iden_ext_val(uint8_t vbuf[256],
 	vbuf[5] = 0x09U;
 	voff = 6U;
 
-	/* Sub-TLV 0x40 (VendorDevIdenExt) */
+	/* Sub-TLV 0x40 (VendorDevIdenExt): match the stock ZTE layout seen
+	 * from a BE3600 Pro 0x0007: serial[128], empty string, model, "ZTE",
+	 * market_sign, empty string, BE32 0x00000080, then 9 reserved zero
+	 * bytes.  Stock model names are 12 bytes, giving a 165-byte payload;
+	 * pad shorter model names with zeros so the outer value is 180 bytes. */
 	sub40_hdr = voff;
 	vbuf[voff++] = 0x40U;
 	voff += 2U; /* reserve 2B BE sub-length */
@@ -1081,17 +1085,47 @@ static size_t build_zte_dev_iden_ext_val(uint8_t vbuf[256],
 	vbuf[voff++] = 0x00U; /* str[4]: "" */
 	put_be32(vbuf + voff, 0x00000080U);
 	voff += 4U;
+	memset(vbuf + voff, 0, 9U); /* stock reserved tail */
+	voff += 9U;
+	while (voff - sub40_start < 165U)
+		vbuf[voff++] = 0x00U;
 
 	put_be16(vbuf + sub40_hdr + 1U, (uint16_t)(voff - sub40_start));
 
-	/* Sub-TLV 0x41 (DeviceVersion) */
+	/* Sub-TLV 0x41 (DeviceVersion): stock BE3600 reports 03 02 01. */
 	vbuf[voff++] = 0x41U;
 	put_be16(vbuf + voff, 3U);
 	voff += 2U;
 	vbuf[voff++] = 0x03U;
-	vbuf[voff++] = 0x03U;
-	vbuf[voff++] = 0x03U;
+	vbuf[voff++] = 0x02U;
+	vbuf[voff++] = 0x01U;
 	return voff;
+}
+
+/* A stock ZTE peer expects the first vendor-specific TLV to be 00:19:C6.
+ * Keep our own ZMesh-Ext (02:5A:4D) TLV behind it when inserting the ZTE
+ * DevIdenExt block, instead of appending after it. */
+static size_t find_zmesh_ext_vendor_tlv(const uint8_t *buf, size_t start, size_t end)
+{
+	static const uint8_t zmesh_ext_oui[3] = {
+		ZMESH_EXT_OUI_0, ZMESH_EXT_OUI_1, ZMESH_EXT_OUI_2
+	};
+	size_t pos = start;
+
+	while (pos + 3U <= end) {
+		uint8_t tt = buf[pos];
+		uint16_t tl = get_be16(buf + pos + 1U);
+
+		if (tt == ZMESH_TLV_EOM)
+			break;
+		if ((size_t)tl > end - pos - 3U)
+			break;
+		if (tt == ZMESH_TLV_VENDOR_SPECIFIC && tl >= 3U &&
+		    memcmp(buf + pos + 3U, zmesh_ext_oui, 3U) == 0)
+			return pos;
+		pos += 3U + (size_t)tl;
+	}
+	return end;
 }
 
 zmesh_err_t zmesh_1905_put_zte_dev_iden_ext(struct zmesh_cmdu_writer *w,
@@ -1115,7 +1149,7 @@ zmesh_err_t zmesh_1905_append_zte_dev_iden_ext_tlv(uint8_t *tlv_buf, size_t cap,
 						   const char *market_sign)
 {
 	uint8_t vbuf[256];
-	size_t vlen, cur;
+	size_t vlen, cur, insert_at;
 
 	if (!tlv_buf || !tlv_len_io || !al_mac)
 		return ZMESH_ERR_INVAL;
@@ -1123,9 +1157,12 @@ zmesh_err_t zmesh_1905_append_zte_dev_iden_ext_tlv(uint8_t *tlv_buf, size_t cap,
 	cur = *tlv_len_io;
 	if (cur + 3U + vlen > cap)
 		return ZMESH_ERR_NOSPC;
-	tlv_buf[cur] = ZMESH_TLV_VENDOR_SPECIFIC;
-	put_be16(tlv_buf + cur + 1U, (uint16_t)vlen);
-	memcpy(tlv_buf + cur + 3U, vbuf, vlen);
+	insert_at = find_zmesh_ext_vendor_tlv(tlv_buf, 0U, cur);
+	memmove(tlv_buf + insert_at + 3U + vlen, tlv_buf + insert_at,
+		cur - insert_at);
+	tlv_buf[insert_at] = ZMESH_TLV_VENDOR_SPECIFIC;
+	put_be16(tlv_buf + insert_at + 1U, (uint16_t)vlen);
+	memcpy(tlv_buf + insert_at + 3U, vbuf, vlen);
 	*tlv_len_io = cur + 3U + vlen;
 	return ZMESH_OK;
 }
@@ -1137,7 +1174,7 @@ zmesh_err_t zmesh_1905_append_zte_dev_iden_ext(uint8_t *cmdu_buf, size_t cap,
 					       const char *market_sign)
 {
 	uint8_t vbuf[256];
-	size_t vlen, cur, insert_at;
+	size_t vlen, cur, eom_at, insert_at;
 
 	if (!cmdu_buf || !len_io || !al_mac)
 		return ZMESH_ERR_INVAL;
@@ -1149,13 +1186,13 @@ zmesh_err_t zmesh_1905_append_zte_dev_iden_ext(uint8_t *cmdu_buf, size_t cap,
 	vlen = build_zte_dev_iden_ext_val(vbuf, al_mac, model, market_sign);
 	if (cur + 3U + vlen > cap)
 		return ZMESH_ERR_NOSPC;
-	insert_at = cur - 3U;
+	eom_at = cur - 3U;
+	insert_at = find_zmesh_ext_vendor_tlv(cmdu_buf, ZMESH_1905_HDR_LEN, eom_at);
+	memmove(cmdu_buf + insert_at + 3U + vlen, cmdu_buf + insert_at,
+		cur - insert_at); /* move following TLVs and EOM */
 	cmdu_buf[insert_at] = ZMESH_TLV_VENDOR_SPECIFIC;
 	put_be16(cmdu_buf + insert_at + 1U, (uint16_t)vlen);
 	memcpy(cmdu_buf + insert_at + 3U, vbuf, vlen);
-	cmdu_buf[insert_at + 3U + vlen]     = 0x00U;
-	cmdu_buf[insert_at + 3U + vlen + 1U] = 0x00U;
-	cmdu_buf[insert_at + 3U + vlen + 2U] = 0x00U;
 	*len_io = cur + 3U + vlen;
 	return ZMESH_OK;
 }

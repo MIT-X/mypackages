@@ -1281,25 +1281,28 @@ static bool tp_is_sub59_header(const uint8_t *tlv_buf, size_t tlv_len)
 	       tlv_buf[6] == 0x59U;
 }
 
-static bool tp_try_decrypt_cmdu(const struct zmesh_mod_host_api *host,
-				const uint8_t src_mac[6], uint16_t msg_type,
-				uint16_t mid, uint8_t flags,
-				const uint8_t *tlv_buf, size_t tlv_len,
-				uint8_t *plain_tlvs, size_t plain_cap,
-				size_t *plain_len_out, uint64_t *pn_out,
-				bool *used_mcast_out)
+static bool tp_try_decrypt_one_envelope(const struct zmesh_mod_host_api *host,
+					const uint8_t src_mac[6], uint16_t msg_type,
+					uint16_t mid, uint8_t fid, uint8_t flags,
+					const uint8_t *tlv_buf, size_t tlv_len,
+					size_t *consumed_out,
+					uint8_t *plain_tlvs, size_t plain_cap,
+					size_t *plain_len_out, uint64_t *pn_out,
+					bool *used_mcast_out)
 {
 	uint16_t l59, s59_len, aad_len, l58, s58_len;
-	size_t t58_off, rem, ct_len, vlen;
+	size_t t58_off, rem, ct_len, vlen, env_len;
 	const uint8_t *v59, *t58, *pn, *ct, *tag;
 	uint8_t aad[160];
 	const uint8_t *dst_cands[2];
 	const uint8_t *key_cands[2];
-	uint8_t flag_cands[3];
+	uint8_t flag_cands[4];
+	uint8_t non_last;
 	size_t nflags = 0U, di, fi, ki;
 	bool ok = false, matched_mcast = false;
 
-	if (!host || !g_tp.keys_ready || !tlv_buf || !plain_tlvs || !plain_len_out)
+	if (!host || !g_tp.keys_ready || !tlv_buf || !plain_tlvs ||
+	    !plain_len_out || !consumed_out)
 		return false;
 	if (tlv_len < 15U + 18U || tlv_buf[0] != ZMESH_TLV_VENDOR_SPECIFIC)
 		return false;
@@ -1319,7 +1322,7 @@ static bool tp_try_decrypt_cmdu(const struct zmesh_mod_host_api *host,
 	if (aad_len < 22U || aad_len > sizeof(aad))
 		return false;
 	t58_off = (size_t)(aad_len - 22U);
-	if (t58_off >= tlv_len)
+	if (t58_off < 3U + (size_t)l59 || t58_off >= tlv_len)
 		return false;
 	rem = tlv_len - t58_off;
 	if (rem < 18U)
@@ -1336,6 +1339,7 @@ static bool tp_try_decrypt_cmdu(const struct zmesh_mod_host_api *host,
 	if (s58_len < 9U + 16U || 6U + (size_t)s58_len > (size_t)l58)
 		return false;
 
+	env_len = t58_off + 3U + (size_t)l58;
 	pn = t58 + 9U;
 	ct = t58 + 18U;
 	ct_len = (size_t)(s58_len - 9U - 16U);
@@ -1350,7 +1354,7 @@ static bool tp_try_decrypt_cmdu(const struct zmesh_mod_host_api *host,
 	aad[15] = 0x00U;
 	tp_wr_be16(aad + 16U, msg_type);
 	tp_wr_be16(aad + 18U, mid);
-	aad[20] = 0x00U;
+	aad[20] = fid;
 	if (t58_off > 0U)
 		memcpy(aad + 22U, tlv_buf, t58_off);
 
@@ -1360,9 +1364,12 @@ static bool tp_try_decrypt_cmdu(const struct zmesh_mod_host_api *host,
 	key_cands[1] = g_tp.mcast_key;
 
 	flag_cands[nflags++] = flags;
-	if (flags != ZMESH_1905_FLAG_LAST_FRAG)
+	non_last = (uint8_t)(flags & (uint8_t)~ZMESH_1905_FLAG_LAST_FRAG);
+	if (non_last != flags)
+		flag_cands[nflags++] = non_last;
+	if (flags != ZMESH_1905_FLAG_LAST_FRAG && non_last != ZMESH_1905_FLAG_LAST_FRAG)
 		flag_cands[nflags++] = ZMESH_1905_FLAG_LAST_FRAG;
-	if (flags != 0x00U)
+	if (flags != 0x00U && non_last != 0x00U)
 		flag_cands[nflags++] = 0x00U;
 
 	for (di = 0U; di < 2U && !ok; ++di) {
@@ -1395,11 +1402,92 @@ static bool tp_try_decrypt_cmdu(const struct zmesh_mod_host_api *host,
 			break;
 		vlen += 3U + (size_t)l;
 	}
+	*consumed_out = env_len;
 	*plain_len_out = vlen;
 	if (pn_out)
 		*pn_out = tp_rd_le64(pn);
 	if (used_mcast_out)
 		*used_mcast_out = matched_mcast;
+	return true;
+}
+
+/*
+ * Decrypt either a single whole-CMDU envelope (fid=0) or consecutive
+ * per-fragment (0x59 + 0x58) envelopes reassembled by cmdu_reassemble()
+ * (fid=0, 1, 2, ...). All envelopes in a reassembled frame must authenticate.
+ */
+static bool tp_try_decrypt_cmdu(const struct zmesh_mod_host_api *host,
+				const uint8_t src_mac[6], uint16_t msg_type,
+				uint16_t mid, uint8_t flags,
+				const uint8_t *tlv_buf, size_t tlv_len,
+				uint8_t *plain_tlvs, size_t plain_cap,
+				size_t *plain_len_out, uint64_t *pn_out,
+				bool *used_mcast_out)
+{
+	size_t off = 0U, total_plain = 0U;
+	uint64_t max_pn = 0U;
+	bool first_mcast = false, saw_eom = false;
+	unsigned int fid = 0U;
+
+	if (!host || !g_tp.keys_ready || !tlv_buf || !plain_tlvs || !plain_len_out)
+		return false;
+
+	while (off < tlv_len && tp_is_sub59_header(tlv_buf + off, tlv_len - off)) {
+		size_t consumed = 0U, seg_len = 0U;
+		uint64_t seg_pn = 0U;
+		bool seg_mcast = false;
+
+		if (fid > 255U)
+			return false;
+		if (!tp_try_decrypt_one_envelope(host, src_mac, msg_type, mid,
+						 (uint8_t)fid, flags,
+						 tlv_buf + off, tlv_len - off,
+						 &consumed,
+						 plain_tlvs + total_plain,
+						 plain_cap - total_plain,
+						 &seg_len, &seg_pn, &seg_mcast))
+			return false;
+		if (consumed == 0U)
+			return false;
+		if (fid == 0U) {
+			first_mcast = seg_mcast;
+			max_pn = seg_pn;
+		} else {
+			if (seg_mcast != first_mcast)
+				return false;
+			if (seg_pn > max_pn)
+				max_pn = seg_pn;
+		}
+		total_plain += seg_len;
+		off += consumed;
+		saw_eom = false;
+		while (off + 3U <= tlv_len &&
+		       tlv_buf[off] == ZMESH_TLV_EOM &&
+		       tp_rd_be16(tlv_buf + off + 1U) == 0U) {
+			off += 3U;
+			saw_eom = true;
+		}
+		fid++;
+	}
+
+	if (fid == 0U)
+		return false;
+	if (off < tlv_len) {
+		/* Only Ethernet zero-padding after a terminating EOM TLV is valid;
+		 * reject truncated/corrupted trailing fragments or unencrypted TLVs. */
+		if (!saw_eom)
+			return false;
+		while (off < tlv_len) {
+			if (tlv_buf[off] != 0x00U)
+				return false;
+			off++;
+		}
+	}
+	*plain_len_out = total_plain;
+	if (pn_out)
+		*pn_out = max_pn;
+	if (used_mcast_out)
+		*used_mcast_out = first_mcast;
 	return true;
 }
 
@@ -3372,30 +3460,57 @@ static void tp_parse_mapd_json(const struct zmesh_mod_host_api *host,
 			       struct tp_peer_ctx *peer,
 			       const struct tp_jval *root)
 {
+	static const struct {
+		const char *key;
+		const char *band;
+		const char *vrole;
+	} mapd_lists[] = {
+		{ "wlan_sta_list_2g", "2.4G", "main" },
+		{ "wlan_sta_list_5g", "5G", "main" },
+		{ "wlan_sta_list_5g2", "5G", "main" },
+		{ "wlan_sta_list_guest", "2.4G", "guest" },
+		{ "wlan_sta_list_guest_5g", "5G", "guest" },
+	};
 	struct tp_jval md = *root, tmp;
 	uint64_t now_ms = tp_now_ms(host);
 	size_t i, reported = 0U;
+	bool has_list_key = false;
 
 	if (tp_js_obj_get(root, "mapd", &tmp) && tmp.type == '{')
 		md = tmp;
 	if (md.type != '{')
 		return;
 
+	for (i = 0U; i < sizeof(mapd_lists) / sizeof(mapd_lists[0]); ++i) {
+		if (tp_js_obj_get(&md, mapd_lists[i].key, &tmp)) {
+			has_list_key = true;
+			break;
+		}
+	}
+	if (!has_list_key)
+		return;
+
 	for (i = 0U; i < TP_MAX_STA_CACHE; ++i)
 		peer->sta_cache[i].from_mapd = false;
 
-	tp_ingest_mapd_list(host, peer, &md, "wlan_sta_list_2g", "2.4G", "main", now_ms, &reported);
-	tp_ingest_mapd_list(host, peer, &md, "wlan_sta_list_5g", "5G", "main", now_ms, &reported);
-	tp_ingest_mapd_list(host, peer, &md, "wlan_sta_list_5g2", "5G", "main", now_ms, &reported);
-	tp_ingest_mapd_list(host, peer, &md, "wlan_sta_list_guest", "2.4G", "guest", now_ms, &reported);
-	tp_ingest_mapd_list(host, peer, &md, "wlan_sta_list_guest_5g", "5G", "guest", now_ms, &reported);
+	for (i = 0U; i < sizeof(mapd_lists) / sizeof(mapd_lists[0]); ++i)
+		tp_ingest_mapd_list(host, peer, &md, mapd_lists[i].key,
+				    mapd_lists[i].band, mapd_lists[i].vrole,
+				    now_ms, &reported);
 
-	peer->has_mapd_seen = true;
-	peer->last_mapd_ms = now_ms;
+	if (reported > 0U) {
+		peer->has_mapd_seen = true;
+		peer->last_mapd_ms = now_ms;
+	}
 
-	if (host && host->prune_node_clients)
+	/* Only prune OEM_WIFI if mapd has actually provided stations on this peer,
+	 * and apply a 45s grace window so stations freshly refreshed by hosts_info
+	 * (~24s cycle) or 1905 metrics are not transiently wiped when mapd omits them. */
+	if (peer->has_mapd_seen && host && host->prune_node_clients) {
+		uint64_t cutoff_ms = (now_ms > 45000ULL) ? (now_ms - 45000ULL) : 0ULL;
 		host->prune_node_clients(host->host_ctx, peer->al_mac,
-					 ZMESH_CLI_SRC_OEM_WIFI, now_ms);
+					 ZMESH_CLI_SRC_OEM_WIFI, cutoff_ms);
+	}
 }
 
 static void tp_ingest_host_entry(const struct zmesh_mod_host_api *host,

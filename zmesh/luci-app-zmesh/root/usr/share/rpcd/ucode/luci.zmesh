@@ -1834,11 +1834,20 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 
 	/* Pass 1: Collect remote node identity, mesh infrastructure MACs, and BSSID->band lookup */
 	const radio_band_by_bssid = {};
+	const wireless_bh_ports = {};
 	for (let r in (raw_nodes || [])) {
 		const am = lc(trim('' + (r.al_mac || r.node_id || '')));
 		if (!valid_mac(am) || am == ctrl_mac)
 			continue;
 		mesh_macs[am] = true;
+		const br_mac_lc = lc(trim('' + (r.br_mac || '')));
+		if (valid_mac(br_mac_lc))
+			mesh_macs[br_mac_lc] = true;
+		if (r.online !== false) {
+			const nfp = fdb_map[am] || (valid_mac(br_mac_lc) ? (fdb_map[br_mac_lc] || '') : '');
+			if (length(nfp) > 0 && is_wireless_bridge_port(nfp))
+				wireless_bh_ports[nfp] = true;
+		}
 		for (let rad in (type(r.radios) == 'array' ? r.radios : [])) {
 			const rb = lc(trim('' + (rad.bssid || '')));
 			const rr = lc(trim('' + (rad.ruid || '')));
@@ -1864,6 +1873,8 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 		}
 	}
 
+	const reclaimed_ctrl = {};
+
 	for (let r in (raw_nodes || [])) {
 		const am = lc(trim('' + (r.al_mac || r.node_id || '')));
 		if (!valid_mac(am) || am == ctrl_mac)
@@ -1871,17 +1882,39 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 		const ov = lookup_override(overrides, am);
 		const is_online_node = (r.online !== false);
 		const norm_bh = normalize_backhaul(r.backhaul_type);
-		const bh_port = fdb_map[am] || r.backhaul_port || '';
+		const br_mac_lc = lc(trim('' + (r.br_mac || '')));
+		const node_fdb_port = fdb_map[am] || (valid_mac(br_mac_lc) ? (fdb_map[br_mac_lc] || '') : '');
+		const bh_port = node_fdb_port || r.backhaul_port || '';
 		const bh_spd = bh_port ? (port_info.speed_by_if[bh_port] || 0) : 0;
 
-		if (is_online_node && length(bh_port) > 0 && !is_wireless_bridge_port(bh_port) && norm_bh == 'wired')
-			port_node_count[bh_port] = (port_node_count[bh_port] || 0) + 1;
+		if (is_online_node && length(node_fdb_port) > 0 && !is_wireless_bridge_port(node_fdb_port) && norm_bh == 'wired')
+			port_node_count[node_fdb_port] = (port_node_count[node_fdb_port] || 0) + 1;
 
 		const r_clients = [];
 		for (let rc in (type(r.clients) == 'array' ? r.clients : [])) {
 			const cm_mac = lc(trim('' + (rc.mac || '')));
 			if (!valid_mac(cm_mac) || mesh_macs[cm_mac] || ctrl_wifi_macs[cm_mac])
 				continue;
+			/* Cross-check controller bridge FDB: only compare in the controller
+			 * FDB port namespace (never against remote self-reported port labels
+			 * like "WAN"/"LAN1"). Reject remote claims observed on a different
+			 * controller wired port (reclaiming into Pass 2) or on another active
+			 * wireless-backhaul port, while ignoring stale controller Wi-Fi FDB
+			 * entries when no wireless-backhaul node owns that port. */
+			const wfp = fdb_map[cm_mac] || '';
+			const wfp_wireless = is_wireless_bridge_port(wfp);
+			const nfp_wireless = is_wireless_bridge_port(node_fdb_port);
+			if (length(wfp) > 0 && length(node_fdb_port) > 0 && node_fdb_port != 'br-lan' &&
+			    (nfp_wireless ? !wfp_wireless : (wfp != node_fdb_port && (!wfp_wireless || wireless_bh_ports[wfp])))) {
+				if (!wfp_wireless) {
+					const prev_rc = reclaimed_ctrl[cm_mac] || {};
+					reclaimed_ctrl[cm_mac] = {
+						ip: prev_rc.ip || rc.ip || '',
+						hostname: prev_rc.hostname || rc.hostname || ''
+					};
+				}
+				continue;
+			}
 			known_macs[cm_mac] = true;
 			const cm = client_meta[cm_mac] || {};
 			let ct = lc(trim('' + (rc.conn_type || '')));
@@ -1936,7 +1969,8 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 			continue;
 		if (agent_mode && length(uplink_port) && port == uplink_port)
 			continue;
-		if (!net_maps.ip_by_mac[mac] && !net_maps.arp_alive[mac])
+		const rc_fb = reclaimed_ctrl[mac];
+		if (!net_maps.ip_by_mac[mac] && !net_maps.arp_alive[mac] && !rc_fb)
 			continue;
 		known_macs[mac] = true;
 		const cm = client_meta[mac] || {};
@@ -1944,8 +1978,8 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 		const is_shared = (port_node_count[port] || 0) > 0;
 		push(ctrl_clients, {
 			mac: mac,
-			ip: net_maps.ip_by_mac[mac] || '',
-			hostname: net_maps.host_by_mac[mac] || '',
+			ip: net_maps.ip_by_mac[mac] || (rc_fb ? rc_fb.ip : '') || '',
+			hostname: net_maps.host_by_mac[mac] || (rc_fb ? rc_fb.hostname : '') || '',
 			alias: cm.alias || '',
 			pinned_node: cm.pinned_node || '',
 			pinned_band: cm.pinned_band || '',
@@ -4356,8 +4390,8 @@ const methods = {
 						return { ok: false, error: '目标绑定节点 ID 无效' };
 				}
 				const pb = lc(trim('' + (p.pinned_band ?? '')));
-				if (length(pb) > 0 && !(pb in [ '2g', '5g' ]))
-					return { ok: false, error: '绑定频段仅支持 2g 或 5g' };
+				if (length(pb) > 0 && !(pb in [ '2g', '5g', '6g' ]))
+					return { ok: false, error: '绑定频段仅支持 2g、5g 或 6g' };
 
 				const sec = safe_client_sec(mac);
 				const uci = cursor();
@@ -4373,6 +4407,7 @@ const methods = {
 				else
 					uci.delete('zmesh', sec, 'pinned_band');
 				uci.commit('zmesh');
+				system('/etc/init.d/zmeshd reload >/dev/null 2>&1');
 				return { ok: true, mac: mac, pinned_node: pn, pinned_band: pb };
 			}
 

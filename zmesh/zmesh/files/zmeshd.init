@@ -14,6 +14,32 @@ json_escape() {
 	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+# Clients bound to a node or band on the pages
+_zmesh_append_client_pin() {
+	local _sec="$1" _m _n _b
+	config_get _m "$_sec" mac
+	config_get _n "$_sec" pinned_node
+	config_get _b "$_sec" pinned_band
+	case "$_m" in ??:??:??:??:??:??) ;; *) return 0 ;; esac
+	case "$_n" in ""|??:??:??:??:??:??) ;; *) return 0 ;; esac
+	case "$_m$_n" in *[!0-9A-Fa-f:]*) return 0 ;; esac
+	case "$_b" in
+		2g|2G) _b="2g" ;;
+		5g|5G) _b="5g" ;;
+		6g|6G) _b="6g" ;;
+		*) _b="" ;;
+	esac
+	[ -n "$_n$_b" ] || return 0
+	client_pin_json="${client_pin_json:+$client_pin_json, }{\"mac\": \"$_m\", \"node\": \"$_n\", \"band\": \"$_b\"}"
+}
+
+client_pins_json() {
+	local client_pin_json=""
+
+	config_foreach _zmesh_append_client_pin client
+	printf '%s' "$client_pin_json"
+}
+
 generate_json_config() {
 	local role bridge ssid psk enc ubus_pass mod_dir profile_dir hook_dir
 	local smart_connect mlo_enable band_steering roam_11k roam_11v roam_11r
@@ -217,7 +243,8 @@ generate_json_config() {
   "acl_macs": [$acl_macs_json],
   "mod_dir": "$(json_escape "$mod_dir")",
   "profile_dir": "$(json_escape "$profile_dir")",
-  "hook_dir": "$(json_escape "$hook_dir")"
+  "hook_dir": "$(json_escape "$hook_dir")",
+  "client_pins": [$(client_pins_json)]
 }
 EOF
 		chmod 600 "${CONF_JSON}.tmp.$$" 2>/dev/null || true

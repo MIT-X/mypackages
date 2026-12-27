@@ -19,6 +19,7 @@
 #include "zmeshd_roam.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -595,6 +596,77 @@ static void load_fronthaul_config(struct zmeshd_state *st, const char *buf)
 	fronthaul_rebuild(st);
 }
 
+/* client_pins: [{"mac": .., "node": .., "band": ..}, ...] */
+ZMESH_NOINLINE
+static void load_client_pins(struct zmeshd_roam_engine *eng, const char *json)
+{
+	const char *p = json_find_key_val(json, "client_pins"), *e;
+	struct zmesh_roam_pin old_pins[ZMESH_ROAM_MAX_PINS];
+	size_t old_cnt, i, j;
+
+	if (!p || *p != '[')
+		return;
+	old_cnt = (eng->pin_count <= ZMESH_ROAM_MAX_PINS) ? eng->pin_count : ZMESH_ROAM_MAX_PINS;
+	if (old_cnt > 0U)
+		memcpy(old_pins, eng->pins, old_cnt * sizeof(old_pins[0]));
+	eng->pin_count = 0U;
+	for (++p; *p != '\0'; p = e + 1) {
+		struct zmesh_roam_pin tmp;
+		char obj[256], s[24];
+		size_t copy_len;
+
+		while (*p == ',' || isspace((unsigned char)*p))
+			p++;
+		e = (*p == '{') ? strchr(p, '}') : NULL;
+		if (!e)
+			break;
+		copy_len = (size_t)(e - p);
+		if (copy_len >= sizeof(obj))
+			copy_len = sizeof(obj) - 1U;
+		memcpy(obj, p, copy_len);
+		obj[copy_len] = '\0';
+		memset(&tmp, 0, sizeof(tmp));
+		tmp.band = 0xFFU;
+		if (!json_get_str(obj, "mac", s, sizeof(s)) || !zmesh_parse_mac(s, tmp.mac))
+			continue;
+		if (json_get_str(obj, "node", s, sizeof(s)) && s[0] &&
+		    !zmesh_parse_mac(s, tmp.node_al))
+			continue;
+		if (json_get_str(obj, "band", s, sizeof(s)) && s[0]) {
+			if (s[0] == '2')
+				tmp.band = 0U;
+			else if (s[0] == '5')
+				tmp.band = 1U;
+			else if (s[0] == '6')
+				tmp.band = 2U;
+		}
+		if (tmp.band == 0xFFU && zmesh_mac_is_zero(tmp.node_al))
+			continue;
+		/* Overwrite earlier entry if the same client MAC appears twice */
+		for (j = 0U; j < eng->pin_count; ++j) {
+			if (memcmp(eng->pins[j].mac, tmp.mac, 6U) == 0) {
+				eng->pins[j] = tmp;
+				break;
+			}
+		}
+		if (j == eng->pin_count && eng->pin_count < ZMESH_ROAM_MAX_PINS)
+			eng->pins[eng->pin_count++] = tmp;
+	}
+	/* Clear stale bounce/cooldown/11k backoff only for newly added or modified pins */
+	for (i = 0U; i < eng->pin_count; ++i) {
+		bool same = false;
+		for (j = 0U; j < old_cnt; ++j) {
+			if (memcmp(old_pins[j].mac, eng->pins[i].mac, 6U) == 0) {
+				same = (memcmp(old_pins[j].node_al, eng->pins[i].node_al, 6U) == 0 &&
+					old_pins[j].band == eng->pins[i].band);
+				break;
+			}
+		}
+		if (!same)
+			zmeshd_roam_on_pin_changed(eng, eng->pins[i].mac);
+	}
+}
+
 ZMESH_NOINLINE
 static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 {
@@ -780,6 +852,7 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 	}
 
 	load_fronthaul_config(st, buf);
+	load_client_pins(&st->roam, buf);
 	zmeshd_roam_set_timing(&st->roam,
 			       st->roam_cfg.roam_assoc_grace_ms,
 			       st->roam_cfg.roam_accept_lock_ms,
@@ -2324,6 +2397,29 @@ static void on_local_hapd_btm_resp(const uint8_t sta_mac[6],
 				  target_bssid, zmesh_mono_ms());
 }
 
+static void on_local_hapd_beacon_resp(const uint8_t sta_mac[6], uint8_t token,
+				      uint8_t mode, const uint8_t bssid[6],
+				      uint8_t rcpi, void *ctx)
+{
+	struct zmeshd_state *st = (struct zmeshd_state *)ctx;
+
+	zmeshd_roam_on_beacon_report(&st->roam, sta_mac, token, mode, bssid, rcpi,
+				     zmesh_mono_ms());
+}
+
+static uint8_t roam_request_beacon(void *ctx, const uint8_t sta_mac[6],
+				   const uint8_t bssid[6], uint8_t op_class,
+				   uint8_t channel, const char *ssid)
+{
+	struct zmeshd_state *st = (struct zmeshd_state *)ctx;
+	uint8_t token = 0U;
+
+	if (zmeshd_local_hapd_req_beacon(&st->local_hapd, sta_mac, bssid,
+					 op_class, channel, ssid, &token) != ZMESH_OK)
+		return 0U;
+	return token;
+}
+
 /* ---- M2: Global 802.11k Neighbor Report Synthesis & 3s Debounced Push ---- */
 
 static uint32_t nr_crc32_step(uint32_t crc, const void *data, size_t len)
@@ -3200,6 +3296,8 @@ static void zmeshd_run_roam_arbitrator_tick(struct zmeshd_state *st, uint64_t no
 
 	if (!st || st->role != ZMESH_ROLE_CONTROLLER || !st->roam_cfg.roam_11v)
 		return;
+	st->roam.meas_req = st->roam_cfg.roam_11k ? roam_request_beacon : NULL;
+	st->roam.meas_ctx = st;
 	ccnt = zmeshd_collect_roam_cand_pool(st);
 	pcnt = zmeshd_roam_arbitrate(&st->roam, st->roam.cand_pool, ccnt,
 				     st->roam_cfg.roam_auto_steer,
@@ -6073,6 +6171,7 @@ static struct zmeshd_state *zmeshd_state_alloc(void)
 	zmeshd_local_hapd_init(&st->local_hapd, "/var/run/hostapd", "/var/run/zmesh");
 	st->local_hapd.on_sta_ev = on_local_hapd_sta_ev;
 	st->local_hapd.on_btm_resp = on_local_hapd_btm_resp;
+	st->local_hapd.on_beacon_resp = on_local_hapd_beacon_resp;
 	st->local_hapd.cb_ctx = st;
 	zmeshd_roam_init(&st->roam);
 	return st;
@@ -6233,16 +6332,16 @@ int main(int argc, char **argv)
 #endif
 			if (st->role == ZMESH_ROLE_CONTROLLER && profile_is_set(st)) {
 				size_t ni;
-				struct zmesh_tx_frame tx;
 				(void)broadcast_autocfg_renew(st);
 				for (ni = 0U; ni < st->node_count; ++ni) {
 					if (!node_may_get_profile(st, &st->nodes[ni]))
 						continue;
 					if (zmeshd_ir_lower_intent(&st->ir, &st->nodes[ni],
-								   &st->intent, &tx) == ZMESH_OK &&
-					    tx.len > 0U) {
-						(void)zmeshd_net_send_l2(&st->net, tx.dst_mac,
-									 tx.ethertype, tx.buf, tx.len);
+								   &st->intent, &st->rpc_tx) == ZMESH_OK &&
+					    st->rpc_tx.len > 0U) {
+						(void)zmeshd_net_send_l2(&st->net, st->rpc_tx.dst_mac,
+									 st->rpc_tx.ethertype,
+									 st->rpc_tx.buf, st->rpc_tx.len);
 						(void)snprintf(st->nodes[ni].tx_status,
 							       sizeof(st->nodes[ni].tx_status),
 							       "syncing");

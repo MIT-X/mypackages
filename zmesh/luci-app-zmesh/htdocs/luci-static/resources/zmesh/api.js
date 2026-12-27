@@ -1055,8 +1055,8 @@ function renderClientBandPills(c) {
 	}
 	if (c.pinned_node)
 		out.push(pill('cyan', _('Pin Node:') + (c.pinned_node_name || c.pinned_node)));
-	if (c.pinned_band === '2g' || c.pinned_band === '5g')
-		out.push(pill('purple', c.pinned_band === '2g' ? _('Pin 2.4G') : _('Pin 5G')));
+	if (c.pinned_band === '2g' || c.pinned_band === '5g' || c.pinned_band === '6g')
+		out.push(pill('purple', c.pinned_band === '2g' ? _('Pin 2.4G') : (c.pinned_band === '6g' ? _('Pin 6G') : _('Pin 5G'))));
 	if (c.blocked)
 		out.push(pill('err', _('Blocked')));
 	return out;
@@ -1107,6 +1107,12 @@ function openClientActionModal(client, currentNode, allNodes, onDone, onCancel) 
 		});
 		o = s.option(form.ListValue, 'pinned_band', _('Band Preference'));
 		o.value('', _('Auto Select'));
+		if (c.pinned_band === '6g' || pinCandidates.some(function(pn) {
+			return Array.isArray(pn.radios) && pn.radios.some(function(r) {
+				return r && (String(r.band || '').toLowerCase().indexOf('6') === 0 || Number(r.band) === 2);
+			});
+		}))
+			o.value('6g', _('Prefer / Pin 6G'));
 		o.value('5g', _('Prefer / Pin 5G'));
 		o.value('2g', _('Prefer / Pin 2.4G'));
 	}

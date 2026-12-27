@@ -1059,20 +1059,79 @@ static void test_pr7_and_issue_regressions(void)
 		assert((rmsg.mask & ZMESH_EXT_RCFG_HAS_DISABLED) == 0U);
 	}
 
-	/* 3. Issue #8: ZTE DevIdenExt (00:19:C6) appended cleanly before EOM */
+	/* 3. Issue #8: ZTE DevIdenExt (00:19:C6) before ZMesh-Ext and EOM,
+	 * matching stock BE3600 Pro layout (180B value / 165B sub40). */
 	{
 		static const uint8_t al[6] = { 0x10, 0x22, 0x33, 0x44, 0x55, 0x66 };
 		static const uint8_t zte_oui[3] = { 0x00, 0x19, 0xC6 };
+		static const uint8_t zmesh_oui[3] = { 0x02, 0x5A, 0x4D };
+		struct zmesh_ext_caps_msg ext;
 		const struct zmesh_tlv_span *zv;
+		size_t zv_idx = SIZE_MAX, zx_idx = SIZE_MAX;
+		uint16_t ti;
 
-		assert(zmesh_1905_build_discovery(buf, sizeof(buf), &blen, 200U, al, al, NULL) == ZMESH_OK);
+		memset(&ext, 0, sizeof(ext));
+		assert(zmesh_1905_build_discovery(buf, sizeof(buf), &blen, 200U, al, al, &ext) == ZMESH_OK);
 		assert(zmesh_1905_append_zte_dev_iden_ext(buf, sizeof(buf), &blen, al, "TestModel", "8000") == ZMESH_OK);
 		assert(zmesh_cmdu_parse(buf, blen, &hdr, &tlvs) == ZMESH_OK);
+		for (ti = 0U; ti < tlvs.count; ++ti) {
+			const struct zmesh_tlv_span *t = &tlvs.items[ti];
+			if (t->type == ZMESH_TLV_VENDOR_SPECIFIC && t->len >= 3U) {
+				if (memcmp(t->val, zte_oui, 3U) == 0)
+					zv_idx = ti;
+				else if (memcmp(t->val, zmesh_oui, 3U) == 0)
+					zx_idx = ti;
+			}
+		}
+		assert(zv_idx != SIZE_MAX && zx_idx != SIZE_MAX && zv_idx < zx_idx);
 		zv = zmesh_tlv_find_vendor(&tlvs, zte_oui);
-		assert(zv != NULL && zv->len > 140U);
+		assert(zv != NULL && zv->len == 180U);
 		assert(zv->val[3] == 0x02U && zv->val[4] == 0x00U && zv->val[5] == 0x09U);
-		assert(zv->val[6] == 0x40U);
+		assert(zv->val[6] == 0x40U && zv->val[7] == 0x00U && zv->val[8] == 0xA5U);
 		assert(memcmp(zv->val + 9U, "ZWRT102233445566", 16U) == 0);
+		assert(zv->val[174] == 0x41U && zv->val[175] == 0x00U && zv->val[176] == 0x03U);
+		assert(zv->val[177] == 0x03U && zv->val[178] == 0x02U && zv->val[179] == 0x01U);
+	}
+
+	/* 3b. append_zte_dev_iden_ext_tlv also inserts before 02:5A:4D */
+	{
+		static const uint8_t al[6] = { 0x10, 0x22, 0x33, 0x44, 0x55, 0x66 };
+		static const uint8_t ext_tlv[10] = {
+			0x0BU, 0x00U, 0x07U, 0x02U, 0x5AU, 0x4DU,
+			0x5AU, 0x01U, 0x01U, 0x00U
+		};
+		uint8_t tlv_buf[320];
+		size_t tlen = sizeof(ext_tlv);
+
+		memcpy(tlv_buf, ext_tlv, sizeof(ext_tlv));
+		assert(zmesh_1905_append_zte_dev_iden_ext_tlv(tlv_buf, sizeof(tlv_buf), &tlen,
+							      al, "TestModel", "8000") == ZMESH_OK);
+		assert(tlen == sizeof(ext_tlv) + 3U + 180U);
+		assert(tlv_buf[0] == ZMESH_TLV_VENDOR_SPECIFIC);
+		assert(tlv_buf[3] == 0x00U && tlv_buf[4] == 0x19U && tlv_buf[5] == 0xC6U);
+		assert(tlv_buf[183] == ZMESH_TLV_VENDOR_SPECIFIC);
+		assert(tlv_buf[186] == 0x02U && tlv_buf[187] == 0x5AU && tlv_buf[188] == 0x4DU);
+
+		/* 3c. Edge cases: no ZMesh-Ext TLV, NULL model/market_sign, long model, NOSPC */
+		{
+			static const uint8_t zte_oui[3] = { 0x00, 0x19, 0xC6 };
+			const struct zmesh_tlv_span *zv;
+
+			assert(zmesh_1905_build_discovery(buf, sizeof(buf), &blen, 201U, al, al, NULL) == ZMESH_OK);
+			assert(zmesh_1905_append_zte_dev_iden_ext(buf, sizeof(buf), &blen, al, NULL, NULL) == ZMESH_OK);
+			assert(zmesh_cmdu_parse(buf, blen, &hdr, &tlvs) == ZMESH_OK);
+			zv = zmesh_tlv_find_vendor(&tlvs, zte_oui);
+			assert(zv != NULL && zv->len == 180U);
+			assert(zv->val[6] == 0x40U && zv->val[7] == 0x00U && zv->val[8] == 0xA5U);
+
+			assert(zmesh_1905_build_discovery(buf, sizeof(buf), &blen, 202U, al, al, NULL) == ZMESH_OK);
+			assert(zmesh_1905_append_zte_dev_iden_ext(buf, blen + 182U, &blen, al, "TestModel", "8000") == ZMESH_ERR_NOSPC);
+			assert(zmesh_1905_append_zte_dev_iden_ext(buf, sizeof(buf), &blen, al,
+								  "ZXHN-LongModelNameExceeding12Bytes", "8000") == ZMESH_OK);
+			assert(zmesh_cmdu_parse(buf, blen, &hdr, &tlvs) == ZMESH_OK);
+			zv = zmesh_tlv_find_vendor(&tlvs, zte_oui);
+			assert(zv != NULL && zv->len > 180U && zv->len <= 227U);
+		}
 	}
 
 	/* 4. Issue #10 & #12: band priority (2.4G not clobbered by multi-band 0x85; 6G 0x8F ch=1 kept; bw=0 stays 0) */

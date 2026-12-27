@@ -2,7 +2,7 @@
 # Standalone POSIX C11 build for zmeshd + zmeshd-ir + zmesh-ctl
 #
 # Supports BOTH pruned OEM-only builds (zero zmesh-agent/zmesh-ext/zero-inject!) and full builds:
-#   Full build (default, all 7 modules):
+#   Full build (default, all 8 modules):
 #     make -f Makefile.standalone all
 #   Pruned build (e.g. EasyMesh + TP-Link builtin, ZTE OEM dynamic .so, NO zmesh_ext/owrt_ubus/aimesh):
 #     make -f Makefile.standalone ZMESH_BUILTIN_MODS="easymesh tplink_tpds" ZMESH_DYN_MODS="zte_oem" all
@@ -12,7 +12,7 @@ CFLAGS             := -std=gnu11 -O2 -g -Wall -Wextra -Werror -Iinclude
 SAN_FLAGS          := -fsanitize=address,undefined
 BUILD_DIR          ?= /tmp/zmesh-controller-build
 
-ALL_MODS           := easymesh tplink_tpds zte_oem zml2 zmesh_ext owrt_ubus aimesh
+ALL_MODS           := easymesh tplink_tpds zte_oem zml2 zmesh_ext owrt_ubus aimesh xxeasymesh
 ZMESH_BUILTIN_MODS ?= $(ALL_MODS)
 ZMESH_DYN_MODS     ?= $(ALL_MODS)
 
@@ -72,6 +72,10 @@ endif
 ifneq ($(filter aimesh,$(ZMESH_BUILTIN_MODS)),)
   BUILTIN_FLAGS += -DZMESH_BUILTIN_MOD_AIMESH
   BUILTIN_SRCS  += src/modules/proto_aimesh.c
+endif
+ifneq ($(filter xxeasymesh,$(ZMESH_BUILTIN_MODS)),)
+  BUILTIN_FLAGS += -DZMESH_BUILTIN_MOD_XXEASYMESH
+  BUILTIN_SRCS  += src/modules/proto_xxeasymesh.c
 endif
 
 CROSS_CC     ?= aarch64-openwrt-linux-musl-gcc
@@ -193,6 +197,11 @@ test: bins plugins
 		tests/test_renew.c $(EXPORT_FLAG) $(DL_LIBS) \
 		-o $(BUILD_DIR)/tests/test_renew
 	$(BUILD_DIR)/tests/test_renew
+	$(CC) $(CFLAGS) $(SAN_FLAGS) -I. \
+		$(COMMON_SRCS) tests/test_tpds_multifrag.c \
+		-o $(BUILD_DIR)/tests/test_tpds_multifrag
+	$(BUILD_DIR)/tests/test_tpds_multifrag
+	sh tests/test_zmeshd_init.sh
 
 
 cross-aarch64:

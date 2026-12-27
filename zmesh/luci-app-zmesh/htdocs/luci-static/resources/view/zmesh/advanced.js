@@ -526,7 +526,7 @@ return view.extend({
 						E('label', {}, _('Active BTM Roam Arbitrator')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
 							roamAutoChk,
-							(' ' + _('Enable proactive Soft/Hard BTM steering (disabling keeps L0 <1ms flush and L1 802.11k neighbor reports active)'))
+							(' ' + _('Ask clients with a weak signal to move to a better node. Clients that keep moving back and forth are left alone for 20 minutes'))
 						])
 					]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('5G Band Steering')), bandSteerChk ]),
@@ -555,10 +555,10 @@ return view.extend({
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Anti-Ping-Pong Release RSSI (dBm)')), roamAntiPPrssiIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('BTM Reject Retry Backoff (ms)')), roamRejectBackoffIn ]),
 					E('div', { 'class': 'zmesh-row' }, [
-						E('label', {}, _('Weak-Signal Force Kick')),
+						E('label', {}, _('Disconnect When Steering by Hand')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
 							roamForceChk,
-							(' ' + _('Disconnect and steer client when signal stays 8 dB below threshold and another online node is available'))
+							(' ' + _('A client that is steered to another node by hand is disconnected if it does not move by itself. Automatic steering does this only when the client reported that it hears the other node'))
 						])
 					]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Beacon Interval (40~1000 ms)')), beaconIntIn ]),
