@@ -384,19 +384,38 @@ for (let r in radios) {
 	const dev = r.name;
 	const band = r.band;
 
-	/* Optional local radio overrides from zmesh node section */
+	/* Optional local radio overrides from zmesh node section; global channel
+	 * width is the fallback when the node override is empty. */
 	let radio_explicit_dis = false;
+	const rk = `band_${band}`;
+	const ht_ov = local_ov ? trim('' + (local_ov[`${rk}_htmode`] || '')) : '';
+	const ht_glob = trim('' + (g[`band_${band}_htmode`] || ''));
+	const ht_eff = length(ht_ov) > 0 ? ht_ov : ht_glob;
+	if (length(ht_eff) > 0 && ht_eff != 'auto') {
+		if (uci.get('wireless', dev, 'zmesh_orig_htmode') == null) {
+			const cur_ht = uci.get('wireless', dev, 'htmode');
+			uci.set('wireless', dev, 'zmesh_orig_htmode', cur_ht != null ? ('' + cur_ht) : '__unset__');
+			changed = true;
+		}
+		set_if_diff(dev, 'htmode', ht_eff);
+	} else {
+		const orig_ht = uci.get('wireless', dev, 'zmesh_orig_htmode');
+		if (orig_ht != null) {
+			if (orig_ht == '__unset__')
+				uci.delete('wireless', dev, 'htmode');
+			else
+				uci.set('wireless', dev, 'htmode', orig_ht);
+			uci.delete('wireless', dev, 'zmesh_orig_htmode');
+			changed = true;
+		}
+	}
 	if (local_ov) {
-		const rk = `band_${band}`;
 		const ch = trim('' + (local_ov[`${rk}_channel`] || ''));
-		const ht = trim('' + (local_ov[`${rk}_htmode`] || ''));
 		const txp = trim('' + (local_ov[`${rk}_txpower`] || ''));
 		const lv = lc(trim('' + (local_ov[`${rk}_power_level`] || '')));
 		const dis = local_ov[`${rk}_disabled`];
 		if (length(ch) > 0)
 			set_if_diff(dev, 'channel', ch);
-		if (length(ht) > 0 && ht != 'auto')
-			set_if_diff(dev, 'htmode', ht);
 		if (length(txp) > 0 && txp != 'auto' && +txp > 0)
 			set_if_diff(dev, 'txpower', '' + int(+txp));
 		else if (txp == 'auto')
@@ -481,6 +500,8 @@ for (let r in radios) {
 			set_if_diff(psec, 'key', sec_cfg.key);
 		set_if_diff(psec, 'hidden', hidden);
 		set_if_diff(psec, 'ieee80211k', r11k);
+		set_if_diff(psec, 'rrm_neighbor_report', r11k);
+		set_if_diff(psec, 'rrm_beacon_report', r11k);
 		set_if_diff(psec, 'bss_transition', r11v);
 		set_if_diff(psec, 'wnm_sleep_mode', r11v);
 

@@ -1255,20 +1255,50 @@ static uint16_t opclass_to_bw_mhz(uint8_t oc)
 	}
 }
 
+static uint8_t mtype_ht_rank(uint16_t mtype)
+{
+	if (mtype == 0x0109U)
+		return 4U;
+	if (mtype == 0x0108U || mtype == 0x0118U)
+		return 3U;
+	if (mtype == 0x0105U)
+		return 2U;
+	if (mtype == 0x0103U || mtype == 0x0104U)
+		return 1U;
+	return 0U;
+}
+
 static void fill_radio_htmode(struct zmesh_radio_ir *r, uint16_t mtype)
 {
 	const char *pfx = "HE";
+	uint8_t src = 1U;
 
 	if (!r || r->bw_mhz == 0U)
 		return;
-	if (mtype == 0x0109U || r->bw_mhz >= 320U)
+	if (mtype == 0x0109U || r->bw_mhz >= 320U) {
 		pfx = "EHT";
-	else if (mtype == 0x0108U)
+		src = 2U;
+		r->eht_capable = true;
+	} else if (mtype == 0x0108U || mtype == 0x0118U) {
 		pfx = "HE";
-	else if (mtype == 0x0105U)
+		src = 2U;
+	} else if (mtype == 0x0105U) {
 		pfx = "VHT";
-	else if (mtype == 0x0103U || mtype == 0x0104U)
+		src = 2U;
+	} else if (mtype == 0x0103U || mtype == 0x0104U) {
 		pfx = "HT";
+		src = 2U;
+	} else if (r->htmode_src >= 2U && r->htmode[0]) {
+		/* Keep authoritative protocol prefix when updating bandwidth from 0x8F */
+		if (strncmp(r->htmode, "EHT", 3U) == 0)
+			pfx = "EHT";
+		else if (strncmp(r->htmode, "VHT", 3U) == 0)
+			pfx = "VHT";
+		else if (strncmp(r->htmode, "HT", 2U) == 0)
+			pfx = "HT";
+		src = r->htmode_src;
+	}
+	r->htmode_src = src;
 	(void)snprintf(r->htmode, sizeof(r->htmode), "%s%u", pfx, (unsigned)r->bw_mhz);
 }
 
@@ -1307,6 +1337,7 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 	uint16_t ti;
 	uint8_t ri;
 	bool has_oper_bss = false;
+	uint16_t radio_mtype[ZMESH_MAX_RADIOS] = { 0U };
 
 	if (!tlvs || !node)
 		return;
@@ -1391,7 +1422,7 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 				pos += 9U;
 				if (pos + mlen > t->len)
 					break;
-				if (mtype >= 0x0100U && mtype <= 0x010FU) {
+				if ((mtype >= 0x0100U && mtype <= 0x010FU) || mtype == 0x0118U) {
 					uint8_t det_band = 0U;
 					uint8_t det_src = 0U;
 					uint8_t det_ch = 0U;
@@ -1452,7 +1483,13 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 					}
 					if (r) {
 						uint8_t ruid_band = 0U;
+						size_t ridx = (size_t)(r - node->radios);
 						r->present = true;
+						if (ridx < ZMESH_MAX_RADIOS &&
+						    mtype_ht_rank(mtype) > mtype_ht_rank(radio_mtype[ridx]))
+							radio_mtype[ridx] = mtype;
+						if (mtype == 0x0109U)
+							r->eht_capable = true;
 						if (zte_ruid_band(r->ruid, &ruid_band))
 							radio_set_band(r, ruid_band, 4U);
 						else if (det_src > 0U)
@@ -1468,7 +1505,11 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 								r->bw_mhz = det_bw;
 							if (det_ch > 0U && r->channel == 0U)
 								r->channel = det_ch;
-							fill_radio_htmode(r, mtype);
+						}
+						if (r->bw_mhz > 0U) {
+							uint16_t mt = (ridx < ZMESH_MAX_RADIOS && radio_mtype[ridx] != 0U)
+								      ? radio_mtype[ridx] : mtype;
+							fill_radio_htmode(r, mt);
 						}
 					}
 				}
@@ -1569,8 +1610,11 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 				}
 				if (r->bw_mhz == 0U && max_bw > 0U)
 					r->bw_mhz = max_bw;
-				if (!r->htmode[0] && r->bw_mhz > 0U)
-					fill_radio_htmode(r, 0U);
+				if (!r->htmode[0] && r->bw_mhz > 0U) {
+					size_t ridx = (size_t)(r - node->radios);
+					uint16_t mt = (ridx < ZMESH_MAX_RADIOS) ? radio_mtype[ridx] : 0U;
+					fill_radio_htmode(r, mt);
+				}
 			}
 		} else if (t->type == 0x8FU && t->len >= 8U) {
 			/* Operating Channel Report TLV (Multi-AP 17.2.17) */
@@ -1580,6 +1624,9 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 				size_t pos = 7U;
 				uint8_t oi;
 				uint16_t best_bw = 0U;
+				uint8_t primary_ch = 0U;
+				uint8_t fallback_ch = 0U;
+				uint8_t oc128_ch = 0U;
 				bool band_locked = false;
 
 				r->present = true;
@@ -1588,6 +1635,12 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 					uint8_t ch = t->val[pos + 1U];
 					uint16_t bw = opclass_to_bw_mhz(oc);
 					uint8_t oc_band = 0xFFU;
+					if (oc == 128U && ch > 0U)
+						oc128_ch = ch;
+					/* Agents like ZTE emit op=130 (80+80) alongside op=128 (80)
+					 * with the same single center channel when operating at 80 MHz. */
+					if (oc == 130U && oc128_ch > 0U && ch == oc128_ch)
+						bw = 80U;
 					pos += 2U;
 					if (oc >= 131U && oc <= 137U)
 						oc_band = 2U;
@@ -1596,6 +1649,10 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 					else if (oc >= 81U && oc <= 84U)
 						oc_band = 0U;
 					if (ch > 0U) {
+						if (fallback_ch == 0U)
+							fallback_ch = ch;
+						if (bw == 20U && primary_ch == 0U)
+							primary_ch = ch;
 						/* Live channel is authoritative for
 						 * 2.4G/5G (stock agents misadvertise
 						 * band, e.g. Realtek TYFCA1); lock
@@ -1616,9 +1673,18 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 					if (bw > best_bw)
 						best_bw = bw;
 				}
+				/* Prefer the 20 MHz primary channel when an agent lists the
+				 * 80/160 MHz center channel first (e.g. ZTE reports op=128/ch=155
+				 * before op=124/ch=149). */
+				if (primary_ch > 0U)
+					r->channel = primary_ch;
+				else if (fallback_ch > 0U && r->channel == 0U)
+					r->channel = fallback_ch;
 				if (best_bw > 0U) {
+					size_t ridx = (size_t)(r - node->radios);
+					uint16_t mt = (ridx < ZMESH_MAX_RADIOS) ? radio_mtype[ridx] : 0U;
 					r->bw_mhz = best_bw;
-					fill_radio_htmode(r, 0U);
+					fill_radio_htmode(r, mt);
 				}
 				if (pos < t->len) {
 					int8_t txp = (int8_t)t->val[pos];
@@ -1655,7 +1721,7 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 			}
 		}
 		if (!r->htmode[0] && r->bw_mhz > 0U)
-			fill_radio_htmode(r, 0U);
+			fill_radio_htmode(r, radio_mtype[ri]);
 	}
 }
 

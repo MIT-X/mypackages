@@ -452,6 +452,77 @@ static int zte_oem_match(const struct zmesh_rx_frame *rx)
 	return 0;
 }
 
+/*
+ * ZTE 00:19:C6 Topology Discovery/Response info block (subtype 0x02000940):
+ *   [0..2]   OUI 00:19:C6
+ *   [3..6]   0x02 0x00 0x09 0x40
+ *   [7..8]   payload length (big-endian)
+ *   [9..72]  serial number (64B NUL-padded)
+ *   [73..136] UTF-8 model name (64B NUL-padded)
+ *   [137..]  length-prefixed strings: fw_ver, vendor, hw_ver, market_sign
+ */
+static void zte_copy_clean_str(char *dst, size_t dst_sz,
+			       const uint8_t *src, size_t max_len)
+{
+	size_t n = 0U;
+
+	if (!dst || dst_sz == 0U || !src)
+		return;
+	while (n < max_len && src[n] != '\0' && n + 1U < dst_sz) {
+		uint8_t c = src[n];
+		if (c < 0x20U || c == 0x7FU)
+			break;
+		dst[n] = (char)c;
+		++n;
+	}
+	dst[n] = '\0';
+}
+
+static void zte_parse_topo_vendor_info(const struct zmesh_tlv_span *vt,
+				       struct zmesh_node_ir *node)
+{
+	const uint8_t *body;
+	size_t body_len, pos;
+	uint8_t slen;
+
+	if (!vt || !node || vt->len < 9U + 128U)
+		return;
+	if (vt->val[3] != 0x02U || vt->val[4] != 0x00U ||
+	    vt->val[5] != 0x09U || vt->val[6] != 0x40U)
+		return;
+	body = vt->val + 9U;
+	body_len = vt->len - 9U;
+
+	if (!node->serial_number[0])
+		zte_copy_clean_str(node->serial_number, sizeof(node->serial_number),
+				   body, 64U);
+	if (!node->model[0])
+		zte_copy_clean_str(node->model, sizeof(node->model),
+				   body + 64U, 64U);
+
+	pos = 128U;
+	if (pos < body_len) {
+		slen = body[pos++];
+		if (slen > 0U && pos + slen <= body_len && !node->fw_ver[0])
+			zte_copy_clean_str(node->fw_ver, sizeof(node->fw_ver),
+					   body + pos, slen);
+		pos += slen;
+	}
+	if (pos < body_len) {
+		slen = body[pos++];
+		if (slen > 0U && pos + slen <= body_len && !node->vendor[0])
+			zte_copy_clean_str(node->vendor, sizeof(node->vendor),
+					   body + pos, slen);
+		pos += slen;
+	}
+	if (pos < body_len) {
+		slen = body[pos++];
+		if (slen > 0U && pos + slen <= body_len && !node->hw_ver[0])
+			zte_copy_clean_str(node->hw_ver, sizeof(node->hw_ver),
+					   body + pos, slen);
+	}
+}
+
 static zmesh_err_t zte_oem_decode(const struct zmesh_rx_frame *rx,
 				  struct zmesh_ir_event *ev)
 {
@@ -472,6 +543,7 @@ static zmesh_err_t zte_oem_decode(const struct zmesh_rx_frame *rx,
 		if (vt && vt->len >= 6U) {
 			ver = vt->val[3];
 			cls = vt->val[5];
+			zte_parse_topo_vendor_info(vt, &ev->node);
 		}
 		zmesh_1905_extract_topo_tlvs(rx->tlvs, &ev->node);
 	}
@@ -479,13 +551,14 @@ static zmesh_err_t zte_oem_decode(const struct zmesh_rx_frame *rx,
 	ev->kind = (rx->msg_type == ZMESH_CMDU_VENDOR_SPECIFIC) ?
 		   ZMESH_IR_EV_OEM_TELEMETRY : ZMESH_IR_EV_NODE_SEEN;
 	(void)snprintf(ev->source_proto, sizeof(ev->source_proto), "zte_oem");
-	(void)snprintf(ev->node.vendor, sizeof(ev->node.vendor), "ZTE");
+	if (!ev->node.vendor[0])
+		(void)snprintf(ev->node.vendor, sizeof(ev->node.vendor), "ZTE");
 	if (!ev->node.model[0])
 		(void)snprintf(ev->node.model, sizeof(ev->node.model), "ZTE-OEM-v%u", (unsigned)ver);
 	(void)snprintf(ev->node.proto_id, sizeof(ev->node.proto_id), "zte_oem");
 	ev->node.role = ZMESH_ROLE_AGENT;
 	ev->node.light_state = -1;
-	ev->node.caps_mask |= ZMESH_CAP_STEER;
+	ev->node.caps_mask |= ZMESH_CAP_STEER | ZMESH_CAP_RADIO_OVERRIDE | ZMESH_CAP_KICK;
 	ev->node.backhaul = ZMESH_LINK_WIRED;
 	ev->node.online = true;
 	ev->node.last_seen_ms = zmesh_mono_ms();
@@ -556,12 +629,149 @@ static zmesh_err_t zte_oem_lower_roam(const struct zmesh_node_ir *target,
 					     g_zte_mid++, &safe_req);
 }
 
+static int8_t zte_power_dbm_from_action(const struct zmesh_action_ir *act,
+					const struct zmesh_radio_ir *rd)
+{
+	if (act->txpower_dbm > 0 && act->txpower_dbm <= 30)
+		return act->txpower_dbm;
+	if (act->power_level[0]) {
+		if (strcasecmp(act->power_level, "high") == 0 ||
+		    strcmp(act->power_level, "0") == 0)
+			return 20;
+		if (strcasecmp(act->power_level, "middle") == 0 ||
+		    strcasecmp(act->power_level, "mid") == 0 ||
+		    strcasecmp(act->power_level, "medium") == 0 ||
+		    strcmp(act->power_level, "1") == 0)
+			return 15;
+		if (strcasecmp(act->power_level, "low") == 0 ||
+		    strcmp(act->power_level, "2") == 0)
+			return 10;
+	}
+	return (rd && rd->txpower > 0 && rd->txpower <= 30) ? rd->txpower : 20;
+}
+
+static uint16_t zte_bw_from_htmode(const char *htmode, uint16_t fallback)
+{
+	if (htmode && htmode[0]) {
+		if (strstr(htmode, "160"))
+			return 160U;
+		if (strstr(htmode, "80"))
+			return 80U;
+		if (strstr(htmode, "40"))
+			return 40U;
+		if (strstr(htmode, "20"))
+			return 20U;
+	}
+	return (fallback > 0U) ? fallback : 20U;
+}
+
+static zmesh_err_t zte_oem_exec_action(const struct zmesh_mod_host_api *host,
+				       struct zmesh_node_ir *target,
+				       const struct zmesh_action_ir *act)
+{
+	uint8_t buf[128];
+	size_t len = 0U;
+	uint16_t mid;
+
+	if (!host || !host->send_l2 || !target || !act)
+		return ZMESH_ERR_INVAL;
+	mid = host->next_mid ? host->next_mid(host->host_ctx) : g_zte_mid++;
+
+	if (act->kind == ZMESH_ACT_TXPOWER || act->kind == ZMESH_ACT_RADIO_CFG) {
+		const struct zmesh_radio_ir *rd = NULL;
+		uint8_t i, ch;
+		uint16_t bw;
+		int8_t txp;
+		zmesh_err_t rc;
+
+		for (i = 0U; i < target->radio_count && i < ZMESH_MAX_RADIOS; ++i) {
+			if (target->radios[i].band == act->band) {
+				rd = &target->radios[i];
+				break;
+			}
+		}
+		if (!rd || zmesh_mac_is_zero(rd->ruid))
+			return ZMESH_ERR_NOENT;
+		/* Always send an explicit channel preference alongside TxPower:
+		 * sending an empty 0x8B causes ZTE multiapd to auto-reselect channel. */
+		ch = (act->channel > 0U) ? act->channel : rd->channel;
+		bw = zte_bw_from_htmode(act->htmode, rd->bw_mhz);
+		txp = (act->kind == ZMESH_ACT_TXPOWER || act->txpower_dbm > 0 ||
+		       act->power_level[0]) ? zte_power_dbm_from_action(act, rd) : 0;
+
+		rc = zmesh_1905_build_channel_sel_req(buf, sizeof(buf), &len, mid,
+						      host->local_al_mac,
+						      target->al_mac,
+						      rd->ruid, act->band, ch,
+						      bw, txp);
+		if (rc != ZMESH_OK)
+			return rc;
+		return (zmesh_err_t)host->send_l2(host->host_ctx, target->al_mac,
+						  ZMESH_ETH_P_1905, buf, len);
+	}
+
+	if (act->kind == ZMESH_ACT_KICK || act->kind == ZMESH_ACT_BLOCK ||
+	    act->kind == ZMESH_ACT_UNBLOCK) {
+		uint16_t valid_sec = (act->kind == ZMESH_ACT_UNBLOCK) ? 0U : 15U;
+		uint8_t ctrl = (act->kind == ZMESH_ACT_UNBLOCK) ? 0x01U : 0x00U;
+		uint8_t i, sent = 0U;
+		zmesh_err_t last_rc = ZMESH_ERR_NOENT;
+
+		if (zmesh_mac_is_zero(act->sta_mac))
+			return ZMESH_ERR_INVAL;
+		/* If caller did not specify src_bssid (e.g. LuCI kick RPC only
+		 * passes sta_mac), send 0x8016 for every verified radio BSSID so
+		 * the STA is kicked regardless of which band it is on. */
+		{
+			uint8_t lim = (!zmesh_mac_is_zero(act->src_bssid)) ? 1U :
+				      ((target->radio_count < ZMESH_MAX_RADIOS) ? target->radio_count : ZMESH_MAX_RADIOS);
+			for (i = 0U; i < lim; ++i) {
+				const uint8_t *bssid = NULL;
+				struct zmesh_cmdu_writer w;
+				uint8_t ac_tlv[16];
+
+				if (!zmesh_mac_is_zero(act->src_bssid)) {
+					bssid = act->src_bssid;
+				} else if (target->radios[i].bssid_verified &&
+					   !zmesh_mac_is_zero(target->radios[i].bssid)) {
+					bssid = target->radios[i].bssid;
+				} else {
+					continue;
+				}
+				memset(ac_tlv, 0, sizeof(ac_tlv));
+				memcpy(ac_tlv, bssid, 6U);
+				ac_tlv[6] = ctrl;
+				ac_tlv[7] = (uint8_t)((valid_sec >> 8) & 0xFFU);
+				ac_tlv[8] = (uint8_t)(valid_sec & 0xFFU);
+				ac_tlv[9] = 0x01U;
+				memcpy(ac_tlv + 10, act->sta_mac, 6U);
+				len = 0U;
+				zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_CLIENT_ASSOC_CTRL,
+						host->next_mid ? host->next_mid(host->host_ctx) : g_zte_mid++,
+						ZMESH_1905_FLAG_LAST_FRAG);
+				if (zmesh_cmdu_put_tlv(&w, ZMESH_TLV_CLIENT_ASSOC_CTRL,
+						       ac_tlv, (uint16_t)sizeof(ac_tlv)) != ZMESH_OK)
+					return ZMESH_ERR_NOSPC;
+				if (zmesh_cmdu_finish(&w, &len) != ZMESH_OK)
+					return ZMESH_ERR_NOSPC;
+				last_rc = (zmesh_err_t)host->send_l2(host->host_ctx, target->al_mac,
+								     ZMESH_ETH_P_1905, buf, len);
+				sent++;
+			}
+		}
+		return (sent > 0U) ? last_rc : ZMESH_ERR_NOENT;
+	}
+
+	return ZMESH_ERR_UNSUPPORTED;
+}
+
 static const struct zmesh_proto_ops g_zte_oem_ops = {
 	.match_frame  = zte_oem_match,
 	.decode_to_ir = zte_oem_decode,
 	.lower_intent = zte_oem_lower_intent,
 	.lower_roam   = zte_oem_lower_roam,
-	.on_rx_cmdu   = zte_oem_on_rx_cmdu
+	.on_rx_cmdu   = zte_oem_on_rx_cmdu,
+	.exec_action  = zte_oem_exec_action
 };
 
 static const struct zmesh_mod_desc g_zte_oem_desc = {

@@ -117,6 +117,8 @@ static zmesh_err_t zmesh_ext_decode(const struct zmesh_rx_frame *rx,
 				   ZMESH_IR_EV_TOPO_UPDATE : ZMESH_IR_EV_NODE_SEEN;
 			if (caps.caps_bitmap & ZMESH_EXT_CAP_LED)
 				ev->node.caps_mask |= ZMESH_CAP_LED;
+			if (caps.caps_bitmap & ZMESH_EXT_CAP_LED_STATE_VALID)
+				ev->node.light_state = (caps.caps_bitmap & ZMESH_EXT_CAP_LED_STATE_ON) ? 1 : 0;
 			if (caps.caps_bitmap & ZMESH_EXT_CAP_LOCATE)
 				ev->node.caps_mask |= ZMESH_CAP_LOCATE;
 			if (caps.caps_bitmap & ZMESH_EXT_CAP_REBOOT)
@@ -454,8 +456,13 @@ static zmesh_err_t zmesh_ext_exec_action(const struct zmesh_mod_host_api *host,
 			return ZMESH_ERR_NOSPC;
 		if (zmesh_cmdu_finish(&w, &len) != ZMESH_OK)
 			return ZMESH_ERR_NOSPC;
-		return (zmesh_err_t)host->send_l2(host->host_ctx, target->al_mac,
-						  ZMESH_ETH_P_1905, buf, len);
+		{
+			zmesh_err_t rc = (zmesh_err_t)host->send_l2(host->host_ctx, target->al_mac,
+								 ZMESH_ETH_P_1905, buf, len);
+			if (rc == ZMESH_OK && (act->kind == ZMESH_ACT_LED_ON || act->kind == ZMESH_ACT_LED_OFF))
+				target->light_state = (act->kind == ZMESH_ACT_LED_ON) ? 1 : 0;
+			return rc;
+		}
 	}
 
 	if (act->kind == ZMESH_ACT_REBOOT) {

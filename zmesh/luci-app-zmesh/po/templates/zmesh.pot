@@ -1909,3 +1909,15 @@ msgstr ""
 
 msgid "A client that is steered to another node by hand is disconnected if it does not move by itself. Automatic steering does this only when the client reported that it hears the other node"
 msgstr ""
+
+msgid "2.4G Channel Width"
+msgstr ""
+
+msgid "5G Channel Width"
+msgstr ""
+
+msgid "Follow Current (No Override)"
+msgstr ""
+
+msgid "160/320 MHz requires a compatible 5 GHz channel block; some devices or channels fall back to 80 MHz."
+msgstr ""

@@ -118,6 +118,10 @@ struct zmesh_radio_ir {
 	/* Band was learned from an authoritative source (WSC M1 RF Bands or a
 	 * live channel); ambiguous 0x85 opclass lists must not overwrite it. */
 	uint8_t         band_locked;
+	/* 0=unset, 1=bw-only fallback (e.g. 0x8F), 2=explicit protocol+bw (MediaType / TPDS mode) */
+	uint8_t         htmode_src;
+	/* True once Wi-Fi 7 (EHT / MediaType 0x0109 / TPDS mode 12 / 320 MHz) is observed */
+	bool            eht_capable;
 };
 
 struct zmesh_node_ir {

@@ -26,7 +26,24 @@ struct mock_host_ctx {
 	unsigned int prune_calls;
 	uint8_t last_prune_mask;
 	uint64_t last_prune_cutoff;
+	uint8_t last_tx[1500];
+	size_t last_tx_len;
+	unsigned int tx_calls;
 };
+
+static int mock_send_l2(void *ctx, const uint8_t dst_mac[6], uint16_t ethertype,
+			const uint8_t *payload, size_t len)
+{
+	struct mock_host_ctx *m = (struct mock_host_ctx *)ctx;
+	(void)dst_mac;
+	(void)ethertype;
+	if (len <= sizeof(m->last_tx)) {
+		memcpy(m->last_tx, payload, len);
+		m->last_tx_len = len;
+	}
+	m->tx_calls++;
+	return 0;
+}
 
 static void mock_report_client(void *ctx, const uint8_t node_al[6],
 			       const struct zmesh_client_ir *cli)
@@ -261,10 +278,321 @@ static void test_mapd_pruning(void)
 	assert(mctx.prune_calls == 2U && mctx.last_prune_cutoff == 0ULL);
 }
 
+static void test_wifi6_wifi7_mode_and_mediatype_0118(void)
+{
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs;
+	struct zmesh_node_ir node;
+	uint8_t cmdu[256];
+	struct zmesh_cmdu_writer w;
+	size_t len = 0U;
+	const uint8_t al[6] = { 0x02, 0x0A, 0xEB, 0x74, 0x64, 0x30 };
+	const uint8_t bss[6] = { 0x02, 0x0A, 0xEB, 0x74, 0x64, 0x35 };
+
+	/* 1. IEEE 1905 Device Info TLV with MediaType 0x0109 (Wi-Fi 7, bw_code=3 -> 160MHz) */
+	{
+		uint8_t dev_info[6 + 1 + 6 + 2 + 1 + 10];
+		memset(dev_info, 0, sizeof(dev_info));
+		memcpy(dev_info, al, 6U);
+		dev_info[6] = 1U;
+		memcpy(dev_info + 7, bss, 6U);
+		dev_info[13] = 0x01U;
+		dev_info[14] = 0x09U; /* 802.11be */
+		dev_info[15] = 10U;
+		memcpy(dev_info + 16, bss, 6U);
+		dev_info[23] = 3U;  /* 160 MHz */
+		dev_info[24] = 36U; /* ch 36 */
+
+		zmesh_cmdu_init(&w, cmdu, sizeof(cmdu), ZMESH_CMDU_TOPO_RESPONSE, 1U, ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_DEVICE_INFO, dev_info, sizeof(dev_info)) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&w, &len) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(cmdu, len, &hdr, &tlvs) == ZMESH_OK);
+		memset(&node, 0, sizeof(node));
+		zmesh_1905_extract_topo_tlvs(&tlvs, &node);
+		assert(node.radio_count == 1U);
+		assert(strcmp(node.radios[0].htmode, "EHT160") == 0);
+		assert(node.radios[0].eht_capable);
+		assert(node.radios[0].htmode_src == 2U);
+	}
+
+	/* 2. MediaType 0x0118 (TP-Link TL-7DR6430 after mode="10" Wi-Fi 6 switch) */
+	{
+		uint8_t dev_info[6 + 1 + 6 + 2 + 1 + 10];
+		memset(dev_info, 0, sizeof(dev_info));
+		memcpy(dev_info, al, 6U);
+		dev_info[6] = 1U;
+		memcpy(dev_info + 7, bss, 6U);
+		dev_info[13] = 0x01U;
+		dev_info[14] = 0x18U; /* TP-Link Wi-Fi 6 (802.11ax) */
+		dev_info[15] = 10U;
+		memcpy(dev_info + 16, bss, 6U);
+		dev_info[23] = 3U;  /* 160 MHz */
+		dev_info[24] = 36U; /* ch 36 */
+
+		zmesh_cmdu_init(&w, cmdu, sizeof(cmdu), ZMESH_CMDU_TOPO_RESPONSE, 2U, ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_DEVICE_INFO, dev_info, sizeof(dev_info)) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&w, &len) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(cmdu, len, &hdr, &tlvs) == ZMESH_OK);
+		memset(&node, 0, sizeof(node));
+		zmesh_1905_extract_topo_tlvs(&tlvs, &node);
+		assert(node.radio_count == 1U);
+		assert(strcmp(node.radios[0].htmode, "HE160") == 0);
+		assert(node.radios[0].htmode_src == 2U);
+	}
+
+	/* 3. ZTE 0x8F op=128 + op=130 same center channel (80 MHz, primary ch 149) */
+	{
+		uint8_t opch[6 + 1 + 3 * 2 + 1];
+		memcpy(opch, bss, 6U);
+		opch[6] = 3U;
+		opch[7] = 128U; opch[8] = 155U;
+		opch[9] = 130U; opch[10] = 155U;
+		opch[11] = 124U; opch[12] = 149U;
+		opch[13] = 20U;
+
+		zmesh_cmdu_init(&w, cmdu, sizeof(cmdu), 0x8008U, 3U, ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_put_tlv(&w, 0x8FU, opch, sizeof(opch)) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&w, &len) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(cmdu, len, &hdr, &tlvs) == ZMESH_OK);
+		memset(&node, 0, sizeof(node));
+		zmesh_1905_extract_topo_tlvs(&tlvs, &node);
+		assert(node.radio_count == 1U);
+		assert(node.radios[0].bw_mhz == 80U);
+		assert(node.radios[0].channel == 149U);
+		assert(node.radios[0].htmode_src == 1U);
+	}
+
+	/* 4. TPDS wlan_host_5g JSON mode="12"/"10" parsing & ZMESH_ACT_RADIO_CFG payload */
+	{
+		struct mock_host_ctx mctx;
+		struct zmesh_mod_host_api host, peer_view;
+		struct tp_peer_ctx *peer;
+		struct zmesh_action_ir act;
+		struct tp_jval root;
+		uint8_t plain[512];
+		size_t plen = 0U;
+		uint64_t pn = 0ULL;
+		bool mcast = false;
+		const char *j_be = "{\"wireless\":{\"wlan_host_5g\":{\"channel\":\"36\",\"bandwidth\":\"4\",\"mode\":\"12\"}}}";
+		const char *j_ax = "{\"wireless\":{\"wlan_host_5g\":{\"channel\":\"36\",\"bandwidth\":\"4\",\"mode\":\"10\"}}}";
+
+		memset(&mctx, 0, sizeof(mctx));
+		memset(&host, 0, sizeof(host));
+		memset(&node, 0, sizeof(node));
+		memcpy(node.al_mac, al, 6U);
+		host.host_ctx = &mctx;
+		host.now_ms = 50000ULL;
+		host.send_l2 = mock_send_l2;
+		memcpy(host.local_al_mac, (const uint8_t[]){ 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 }, 6U);
+		memset(&peer_view, 0, sizeof(peer_view));
+		memcpy(peer_view.local_al_mac, al, 6U);
+		memset(g_tp.ucast_key, 0x5AU, sizeof(g_tp.ucast_key));
+		g_tp.keys_ready = true;
+
+		peer = tp_find_or_alloc_peer(al, al, 50000ULL);
+		assert(peer != NULL);
+		peer->pw_ready = true;
+		peer->tx_pn = 1ULL;
+
+		/* Read Wi-Fi 7 (mode=12, bw=4) */
+		assert(parse_json(j_be, &root));
+		tp_parse_wlan_json(peer, &node, &root);
+		assert(node.radio_count == 1U);
+		assert(strcmp(node.radios[0].htmode, "EHT160") == 0);
+		assert(node.radios[0].eht_capable);
+		assert(peer->eht_5g_seen);
+		assert(strcmp(peer->wlan_mode_5g, "12") == 0);
+
+		/* Switch Wi-Fi 7 -> Wi-Fi 6 at same 160 MHz without changing channel/bandwidth */
+		memset(&act, 0, sizeof(act));
+		act.kind = ZMESH_ACT_RADIO_CFG;
+		act.band = 1U;
+		snprintf(act.htmode, sizeof(act.htmode), "HE160");
+		assert(tplink_exec_action(&host, &node, &act) == ZMESH_OK);
+		assert(mctx.tx_calls == 1U && mctx.last_tx_len > 8U);
+		assert(zmesh_cmdu_parse(mctx.last_tx, mctx.last_tx_len, &hdr, &tlvs) == ZMESH_OK);
+		assert(tp_try_decrypt_cmdu(&peer_view, host.local_al_mac, hdr.msg_type, hdr.mid,
+					   hdr.flags, mctx.last_tx + 8U, mctx.last_tx_len - 8U,
+					   plain, sizeof(plain) - 1U, &plen, &pn, &mcast));
+		plain[plen] = '\0';
+		assert(tp_mem_contains((const char *)plain, plen,
+				       "{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"mode\":\"10\"}}}",
+				       strlen("{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"mode\":\"10\"}}}")));
+
+		/* Read back Wi-Fi 6 (mode=10, bw=4) */
+		assert(parse_json(j_ax, &root));
+		tp_parse_wlan_json(peer, &node, &root);
+		assert(strcmp(node.radios[0].htmode, "HE160") == 0);
+		assert(node.radios[0].htmode_src == 2U);
+		assert(node.radios[0].eht_capable); /* sticky so user can switch back */
+
+		/* Switch back Wi-Fi 6 -> Wi-Fi 7 */
+		snprintf(act.htmode, sizeof(act.htmode), "EHT160");
+		assert(tplink_exec_action(&host, &node, &act) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(mctx.last_tx, mctx.last_tx_len, &hdr, &tlvs) == ZMESH_OK);
+		assert(tp_try_decrypt_cmdu(&peer_view, host.local_al_mac, hdr.msg_type, hdr.mid,
+					   hdr.flags, mctx.last_tx + 8U, mctx.last_tx_len - 8U,
+					   plain, sizeof(plain) - 1U, &plen, &pn, &mcast));
+		plain[plen] = '\0';
+		assert(tp_mem_contains((const char *)plain, plen,
+				       "{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"mode\":\"12\"}}}",
+				       strlen("{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"mode\":\"12\"}}}")));
+
+		/* Switch both protocol & bandwidth (HE80) */
+		snprintf(act.htmode, sizeof(act.htmode), "HE80");
+		assert(tplink_exec_action(&host, &node, &act) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(mctx.last_tx, mctx.last_tx_len, &hdr, &tlvs) == ZMESH_OK);
+		assert(tp_try_decrypt_cmdu(&peer_view, host.local_al_mac, hdr.msg_type, hdr.mid,
+					   hdr.flags, mctx.last_tx + 8U, mctx.last_tx_len - 8U,
+					   plain, sizeof(plain) - 1U, &plen, &pn, &mcast));
+		plain[plen] = '\0';
+		assert(tp_mem_contains((const char *)plain, plen,
+				       "{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"bandwidth\":\"3\",\"mode\":\"10\"}}}",
+				       strlen("{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"bandwidth\":\"3\",\"mode\":\"10\"}}}")));
+
+		/* Non-Wi-Fi-7 legacy peer must NOT be sent mode="10" */
+		peer->eht_5g_seen = false;
+		peer->wlan_mode_5g[0] = '\0';
+		node.radios[0].eht_capable = false;
+		snprintf(node.model, sizeof(node.model), "TL-XDR5480");
+		snprintf(node.radios[0].htmode, sizeof(node.radios[0].htmode), "HE160");
+		snprintf(act.htmode, sizeof(act.htmode), "HE80");
+		assert(tplink_exec_action(&host, &node, &act) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(mctx.last_tx, mctx.last_tx_len, &hdr, &tlvs) == ZMESH_OK);
+		assert(tp_try_decrypt_cmdu(&peer_view, host.local_al_mac, hdr.msg_type, hdr.mid,
+					   hdr.flags, mctx.last_tx + 8U, mctx.last_tx_len - 8U,
+					   plain, sizeof(plain) - 1U, &plen, &pn, &mcast));
+		plain[plen] = '\0';
+		assert(tp_mem_contains((const char *)plain, plen,
+				       "{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"bandwidth\":\"3\"}}}",
+				       strlen("{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"bandwidth\":\"3\"}}}")));
+
+		/* 5. Cold-boot Wi-Fi 7 model (TL-7DR6430) starting in Wi-Fi 6 (mode=10) exposes eht_capable and switches back to mode=12 */
+		memset(&node.radios[0], 0, sizeof(node.radios[0]));
+		node.radio_count = 0U;
+		peer->eht_5g_seen = false;
+		peer->wlan_mode_5g[0] = '\0';
+		snprintf(node.model, sizeof(node.model), "TL-7DR6430");
+		assert(parse_json(j_ax, &root));
+		tp_parse_wlan_json(peer, &node, &root);
+		assert(node.radio_count == 1U);
+		assert(strcmp(node.radios[0].htmode, "HE160") == 0);
+		assert(node.radios[0].eht_capable);
+		assert(peer->eht_5g_seen);
+		snprintf(act.htmode, sizeof(act.htmode), "EHT160");
+		assert(tplink_exec_action(&host, &node, &act) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(mctx.last_tx, mctx.last_tx_len, &hdr, &tlvs) == ZMESH_OK);
+		assert(tp_try_decrypt_cmdu(&peer_view, host.local_al_mac, hdr.msg_type, hdr.mid,
+					   hdr.flags, mctx.last_tx + 8U, mctx.last_tx_len - 8U,
+					   plain, sizeof(plain) - 1U, &plen, &pn, &mcast));
+		plain[plen] = '\0';
+		assert(tp_mem_contains((const char *)plain, plen,
+				       "{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"mode\":\"12\"}}}",
+				       strlen("{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"mode\":\"12\"}}}")));
+
+		/* 5b. wlan_get arriving BEFORE dev_info on cold-boot TL-7DR6430 still marks eht_capable once dev_info arrives */
+		{
+			const char *j_dev = "{\"device_info\":{\"info\":{\"device_model\":\"TL-7DR6430\"}}}";
+			memset(&node.radios[0], 0, sizeof(node.radios[0]));
+			node.radio_count = 0U;
+			peer->eht_5g_seen = false;
+			peer->wlan_mode_5g[0] = '\0';
+			snprintf(node.model, sizeof(node.model), "TPDS-Agent");
+			assert(parse_json(j_ax, &root));
+			tp_parse_wlan_json(peer, &node, &root);
+			assert(node.radio_count == 1U && !node.radios[0].eht_capable && !peer->eht_5g_seen);
+			assert(parse_json(j_dev, &root));
+			tp_parse_dev_info_json(peer, &node, &root);
+			assert(strcmp(node.model, "TL-7DR6430") == 0);
+			assert(node.radios[0].eht_capable && peer->eht_5g_seen);
+		}
+
+		/* 6. Unpolled Wi-Fi 7 peer (wlan_mode_5g="") omits mode on pure BW change, emits mode on gen switch */
+		peer->wlan_mode_5g[0] = '\0';
+		snprintf(node.radios[0].htmode, sizeof(node.radios[0].htmode), "EHT160");
+		node.radios[0].htmode_src = 2U;
+		node.radios[0].bw_mhz = 160U;
+		snprintf(act.htmode, sizeof(act.htmode), "EHT80");
+		assert(tplink_exec_action(&host, &node, &act) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(mctx.last_tx, mctx.last_tx_len, &hdr, &tlvs) == ZMESH_OK);
+		assert(tp_try_decrypt_cmdu(&peer_view, host.local_al_mac, hdr.msg_type, hdr.mid,
+					   hdr.flags, mctx.last_tx + 8U, mctx.last_tx_len - 8U,
+					   plain, sizeof(plain) - 1U, &plen, &pn, &mcast));
+		plain[plen] = '\0';
+		assert(tp_mem_contains((const char *)plain, plen,
+				       "{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"bandwidth\":\"3\"}}}",
+				       strlen("{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"bandwidth\":\"3\"}}}")));
+
+		/* 7. Unknown TP-Link mode enum (e.g. "14") must NEVER be overwritten with "10"/"12" */
+		snprintf(peer->wlan_mode_5g, sizeof(peer->wlan_mode_5g), "14");
+		snprintf(act.htmode, sizeof(act.htmode), "HE80");
+		assert(tplink_exec_action(&host, &node, &act) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(mctx.last_tx, mctx.last_tx_len, &hdr, &tlvs) == ZMESH_OK);
+		assert(tp_try_decrypt_cmdu(&peer_view, host.local_al_mac, hdr.msg_type, hdr.mid,
+					   hdr.flags, mctx.last_tx + 8U, mctx.last_tx_len - 8U,
+					   plain, sizeof(plain) - 1U, &plen, &pn, &mcast));
+		plain[plen] = '\0';
+		assert(tp_mem_contains((const char *)plain, plen,
+				       "{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"bandwidth\":\"3\"}}}",
+				       strlen("{\"method\":\"set\",\"wireless\":{\"wlan_host_5g\":{\"bandwidth\":\"3\"}}}")));
+	}
+
+	/* 8. 1905 DEVICE_INFO (mlen=0) followed by 0x8F in same CMDU preserves MediaType 0x0109/0x0118,
+	 * and multi-VAP 0x0109 + 0x0118 in same CMDU keeps EHT160 */
+	{
+		static const uint8_t mac_al[6]  = { 0x3c, 0x06, 0xa7, 0x11, 0x22, 0x33 };
+		static const uint8_t ruid_5g[6] = { 0x3c, 0x06, 0xa7, 0x11, 0x22, 0x35 };
+		uint8_t dev_info_2vap[7 + 9 + 9];
+		uint8_t oper_ch[7 + 2 + 1];
+		struct zmesh_tlv_index ti;
+		struct zmesh_node_ir n2;
+
+		memset(&n2, 0, sizeof(n2));
+		memcpy(dev_info_2vap, mac_al, 6U);
+		dev_info_2vap[6] = 2U;
+		memcpy(dev_info_2vap + 7, ruid_5g, 6U);
+		dev_info_2vap[13] = 0x01U; dev_info_2vap[14] = 0x09U; /* VAP 0: 802.11be, mlen=0 */
+		dev_info_2vap[15] = 0U;
+		memcpy(dev_info_2vap + 16, ruid_5g, 6U);
+		dev_info_2vap[22] = 0x01U; dev_info_2vap[23] = 0x18U; /* VAP 1: 802.11ax, mlen=0 */
+		dev_info_2vap[24] = 0U;
+
+		memcpy(oper_ch, ruid_5g, 6U);
+		oper_ch[6] = 1U;
+		oper_ch[7] = 129U; /* 160 MHz */
+		oper_ch[8] = 50U;
+		oper_ch[9] = 20U;
+
+		memset(&ti, 0, sizeof(ti));
+		ti.count = 2U;
+		ti.items[0].type = ZMESH_TLV_DEVICE_INFO;
+		ti.items[0].len = (uint16_t)sizeof(dev_info_2vap);
+		ti.items[0].val = dev_info_2vap;
+		ti.items[1].type = 0x8FU;
+		ti.items[1].len = (uint16_t)sizeof(oper_ch);
+		ti.items[1].val = oper_ch;
+
+		zmesh_1905_extract_topo_tlvs(&ti, &n2);
+		assert(n2.radio_count == 1U);
+		assert(n2.radios[0].bw_mhz == 160U);
+		assert(n2.radios[0].eht_capable);
+		assert(strcmp(n2.radios[0].htmode, "EHT160") == 0);
+		assert(n2.radios[0].htmode_src == 2U);
+
+		/* Subsequent CMDU where all VAPs report 0x0118 (mlen=0) cleanly transitions to HE160 */
+		dev_info_2vap[14] = 0x18U;
+		zmesh_1905_extract_topo_tlvs(&ti, &n2);
+		assert(strcmp(n2.radios[0].htmode, "HE160") == 0);
+		assert(n2.radios[0].htmode_src == 2U);
+		assert(n2.radios[0].eht_capable); /* sticky */
+	}
+}
+
 int main(void)
 {
 	test_multifrag_decrypt();
 	test_mapd_pruning();
-	printf("[PASS] TP-Link TPDS multi-fragment decrypt & mapd pruning tests passed!\n");
+	test_wifi6_wifi7_mode_and_mediatype_0118();
+	printf("[PASS] TP-Link TPDS multi-fragment decrypt, mapd pruning & Wi-Fi 6/7 mode/0x0118 tests passed!\n");
 	return 0;
 }

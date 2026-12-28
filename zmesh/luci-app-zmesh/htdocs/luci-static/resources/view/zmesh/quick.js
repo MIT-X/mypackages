@@ -18,6 +18,11 @@ return view.extend({
 		var dash = res[1] || {};
 		var isAgent = (dash.role === 'agent' && cfg.role === 'agent');
 		var showTriband5gh = !!(dash.has_triband_5gh || (cfg.ssid_5gh && cfg.ssid_5gh.length > 0));
+		var localNode = null;
+		(dash.nodes || []).forEach(function(n) {
+			if (!localNode && n.node_id === dash.local_node_id)
+				localNode = n;
+		});
 
 		var enInput = E('input', { 'type': 'checkbox', 'checked': cfg.enabled ? 'checked' : null });
 		var archSel = E('select', { 'class': 'zmesh-select' }, [
@@ -56,6 +61,70 @@ return view.extend({
 			E('option', { 'value': 'sae', 'selected': cfg.encryption === 'sae' ? 'selected' : null }, _('WPA3-SAE Personal Only')),
 			E('option', { 'value': 'psk2', 'selected': cfg.encryption === 'psk2' ? 'selected' : null }, _('WPA2-PSK (AES) Compatibility Mode (for legacy vendor agents)')),
 			E('option', { 'value': 'none', 'selected': cfg.encryption === 'none' ? 'selected' : null }, _('Open (No Encryption)'))
+		]);
+
+		function buildHtSelect(bandKey, curVal) {
+			var opts = [ E('option', { 'value': '', 'selected': !curVal ? 'selected' : null }, _('Follow Current (No Override)')) ];
+			var rad = null;
+			if (localNode && Array.isArray(localNode.radios)) {
+				localNode.radios.forEach(function(r) {
+					if (rad)
+						return;
+					var b = String(r.band || '').toLowerCase();
+					if (bandKey === '2g' && (b === '2g' || b === '2.4g'))
+						rad = r;
+					else if (bandKey === '5g' && b === '5g' && String(r.subband || '').toLowerCase() !== '5gh')
+						rad = r;
+				});
+			}
+			var caps = (rad && Array.isArray(rad.supported_htmodes)) ? rad.supported_htmodes : [];
+			function pick(list, fallback) {
+				if (!caps.length)
+					return fallback || list[0] || '';
+				for (var i = 0; i < list.length; i++)
+					if (caps.indexOf(list[i]) >= 0)
+						return list[i];
+				return '';
+			}
+			var seen = {};
+			function add(val, label) {
+				if (!val || seen[val])
+					return;
+				seen[val] = true;
+				opts.push(E('option', { 'value': val, 'selected': curVal === val ? 'selected' : null }, label));
+			}
+			if (bandKey === '2g') {
+				add(pick(['EHT20', 'HE20', 'HT20'], 'HE20'), '20 MHz');
+				add(pick(['EHT40', 'HE40', 'HT40'], 'HE40'), '40 MHz');
+			} else {
+				add(pick(['EHT20', 'HE20', 'VHT20'], 'HE20'), '20 MHz');
+				add(pick(['EHT40', 'HE40', 'VHT40'], 'HE40'), '40 MHz');
+				add(pick(['EHT80', 'HE80', 'VHT80'], 'HE80'), '80 MHz');
+				add(pick(['EHT160', 'HE160', 'VHT160'], 'HE160'), '160 MHz');
+				if (caps.indexOf('EHT320') >= 0)
+					add('EHT320', '320 MHz');
+			}
+			if (curVal && !seen[curVal]) {
+				seen[curVal] = true;
+				opts.push(E('option', { 'value': curVal, 'selected': 'selected' }, curVal));
+			}
+			return E('select', { 'class': 'zmesh-select' }, opts);
+		}
+		var ht2Sel = buildHtSelect('2g', cfg.band_2g_htmode || '');
+		var ht5Sel = buildHtSelect('5g', cfg.band_5g_htmode || '');
+		var ht5Sel5g = buildHtSelect('5g', cfg.band_5g_htmode || '');
+		ht5Sel.addEventListener('change', function() { ht5Sel5g.value = ht5Sel.value; });
+		ht5Sel5g.addEventListener('change', function() { ht5Sel.value = ht5Sel5g.value; });
+		var htHintText = _('160/320 MHz requires a compatible 5 GHz channel block; some devices or channels fall back to 80 MHz.');
+		var htHint = E('div', { 'class': 'zmesh-sub', 'style': 'font-size:11.5px;margin-top:2px;' }, htHintText);
+		var htHint5g = E('div', { 'class': 'zmesh-sub', 'style': 'font-size:11.5px;margin-top:2px;' }, htHintText);
+		var ht5RowMain = E('div', { 'class': 'zmesh-row', 'style': (cfg.smart_connect !== false ? '' : 'display:none;') }, [
+			E('label', {}, _('5G Channel Width')),
+			E('div', { 'style': 'display:flex;flex-direction:column;gap:4px;' }, [ ht5Sel, htHint ])
+		]);
+		var ht5Row5g = E('div', { 'class': 'zmesh-row', 'style': (cfg.smart_connect === false ? '' : 'display:none;') }, [
+			E('label', {}, _('5G Channel Width')),
+			E('div', { 'style': 'display:flex;flex-direction:column;gap:4px;' }, [ ht5Sel5g, htHint5g ])
 		]);
 
 		var default5gSsid = cfg.ssid_5g || ((cfg.ssid || 'ZMesh') + (cfg.essid_suffix || '-5G')).slice(0, 32);
@@ -110,6 +179,7 @@ return view.extend({
 				])
 			]),
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('5G Security Encryption')), enc5gSel ]),
+			ht5Row5g,
 			band5ghBox
 		]);
 
@@ -120,6 +190,8 @@ return view.extend({
 			encLabel.textContent = unified ? _('Security Encryption') : _('2.4G Security Encryption');
 			band5gBox.style.display = unified ? 'none' : 'flex';
 			band5ghBox.style.display = (!unified && showTriband5gh) ? 'flex' : 'none';
+			ht5RowMain.style.display = unified ? '' : 'none';
+			ht5Row5g.style.display = unified ? 'none' : '';
 			if (!unified) {
 				var cur2g = ssidInput.value.trim();
 				var cur5g = ssid5gInput.value.trim();
@@ -272,6 +344,7 @@ return view.extend({
 			});
 			[
 				archSel, oemDirectChk, ssidInput, keyInput, showPwd, encSel, scInput,
+				ht2Sel, ht5Sel, ht5Sel5g,
 				ssid5gInput, key5gInput, showPwd5g, enc5gSel,
 				ssid5ghInput, key5ghInput, showPwd5gh, enc5ghSel,
 				hiddenChk, mloChk, wifi5CompatChk, iotEn, iotSsid, iotKey,
@@ -303,6 +376,8 @@ return view.extend({
 					ssid: ssidInput.value,
 					key: keyInput.value,
 					encryption: encSel.value,
+					band_2g_htmode: ht2Sel.value,
+					band_5g_htmode: ht5Sel.value,
 					ssid_5g: ssid5gInput.value,
 					key_5g: key5gInput.value,
 					encryption_5g: enc5gSel.value,
@@ -407,6 +482,8 @@ return view.extend({
 						])
 					]),
 					E('div', { 'class': 'zmesh-row' }, [ encLabel, encSel ]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('2.4G Channel Width')), ht2Sel ]),
+					ht5RowMain,
 					band5gBox,
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Hide Main Wi-Fi SSID')), hiddenChk ]),
 					E('div', { 'class': 'zmesh-row' }, [

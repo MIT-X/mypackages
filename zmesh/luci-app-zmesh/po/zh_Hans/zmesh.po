@@ -2098,3 +2098,15 @@ msgstr "手动引导时断开终端"
 
 msgid "A client that is steered to another node by hand is disconnected if it does not move by itself. Automatic steering does this only when the client reported that it hears the other node"
 msgstr "手动把终端引导到别的节点时，如果它自己不切换，就断开它。自动引导只有在终端报告能收到目标节点时才会断开"
+
+msgid "2.4G Channel Width"
+msgstr "2.4G 频宽"
+
+msgid "5G Channel Width"
+msgstr "5G 频宽"
+
+msgid "Follow Current (No Override)"
+msgstr "跟随当前（不覆盖）"
+
+msgid "160/320 MHz requires a compatible 5 GHz channel block; some devices or channels fall back to 80 MHz."
+msgstr "160/320 MHz 需要兼容的 5G 信道块；部分设备或信道会自动回退到 80 MHz。"

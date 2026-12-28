@@ -130,7 +130,9 @@ typedef enum {
 	ZMESH_EXT_SUB_LED_CTRL      = 0x0E,
 	ZMESH_EXT_SUB_NODE_REBOOT   = 0x0F,
 	ZMESH_EXT_SUB_FW_UPGRADE    = 0x10,
-	ZMESH_EXT_SUB_FW_STATUS     = 0x11
+	ZMESH_EXT_SUB_FW_STATUS     = 0x11,
+	ZMESH_EXT_SUB_BEACON_REQ    = 0x12,
+	ZMESH_EXT_SUB_BEACON_REP    = 0x13
 } zmesh_ext_subtype_t;
 
 #define ZMESH_EXT_CAP_EASYMESH_R2       (1U << 0)
@@ -147,6 +149,9 @@ typedef enum {
 #define ZMESH_EXT_CAP_LOCATE            (1U << 10)
 #define ZMESH_EXT_CAP_REBOOT            (1U << 11)
 #define ZMESH_EXT_CAP_FW_UPGRADE        (1U << 12)
+#define ZMESH_EXT_CAP_LED_STATE_VALID   (1U << 13)
+#define ZMESH_EXT_CAP_LED_STATE_ON      (1U << 14)
+#define ZMESH_EXT_CAP_BEACON_REPORT     (1U << 15)
 
 typedef enum {
 	ZMESH_2PC_PREPARE  = 1,
