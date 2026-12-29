@@ -1,10 +1,11 @@
 {
 	"luci-app-zmesh": {
-		"description": "ZMesh Modular Wi-Fi Mesh Controller & Multi-OEM Onboarding",
+		"description": "ZMesh Enterprise AC & Modular Multi-OEM Wi-Fi Mesh Controller",
 		"read": {
 			"uci": [
 				"zmesh",
 				"wireless",
+				"network",
 				"oui"
 			],
 			"ubus": {
@@ -13,7 +14,13 @@
 					"get_config",
 					"get_roam_status",
 					"get_diag",
-					"upgrade_status"
+					"upgrade_status",
+					"roompon_query",
+					"get_ac_overview"
+				],
+				"uci": [
+					"get",
+					"changes"
 				],
 				"zte.fttr": [
 					"status"
@@ -28,6 +35,9 @@
 			"file": {
 				"/tmp/zmesh_fw_upload.bin": [
 					"write"
+				],
+				"/tmp/zmesh_roompon_fw.bin": [
+					"write"
 				]
 			},
 			"ubus": {
@@ -38,7 +48,28 @@
 					"mesh_action",
 					"rejoin",
 					"client_action",
-					"node_upgrade"
+					"node_upgrade",
+					"roompon_apply",
+					"roompon_call",
+					"roompon_result",
+					"save_ac_profile",
+					"delete_ac_profile",
+					"save_ac_group",
+					"delete_ac_group",
+					"save_ac_node",
+					"delete_ac_node",
+					"ac_reconcile",
+					"ac_rrm_plan",
+					"ac_poe_action",
+					"ac_wids_ack",
+					"save_ac_guard"
+				],
+				"uci": [
+					"add",
+					"set",
+					"delete",
+					"commit",
+					"changes"
 				]
 			}
 		}

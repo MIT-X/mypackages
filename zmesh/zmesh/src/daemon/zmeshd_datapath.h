@@ -139,7 +139,7 @@ void zmeshd_datapath_record_sta_port(struct zmeshd_datapath *dp, const uint8_t s
 /*
  * Execute full L0 roam flush pipeline with 250ms (sta_mac, new_bssid, new_ifindex) idempotency:
  *   1. Native RTM_DELNEIGH (NTF_MASTER | NTF_SELF) on old_ifindex (if old != 0 && old != new)
- *   2. ZTE NPU ioctl('N', 0x0b) with flags=0 and new_ifindex (if fast_offload)
+ *   2. Standard Linux bridge FDB / roam.d hook notification (if fast_offload)
  *   3. 60B 0x8035 RARP (eth.h_source=sta_mac) out bridge slaves except new_ifindex & local APs
  * Returns true if flush executed, false if suppressed by 250ms idempotency window.
  */

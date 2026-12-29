@@ -161,15 +161,14 @@ static void test_m3_r2_q4_ewma_glitch_immunity_and_adaptive_poll(void)
 	assert(zmeshd_roam_smoothed_dbm(e) == -65);
 	assert(zmeshd_roam_calc_node_poll_ms(&eng, 0U, al, -78, -72) == ZMESH_ROAM_POLL_STEADY_MS);
 
-	/* Advance past 8s grace (t=10000ms), inject SINGLE -72 dBm body-shadowing dip
-	 * (weak-zone instant tracking follows -72 immediately, but 1 sample must not trigger roam) */
+	/* Advance past 8s grace (t=10000ms), inject SINGLE -72 dBm body-shadowing dip (<8 dB drop -> 3/8 EWMA) */
 	cli.signal_dbm = -72;
 	e = zmeshd_roam_observe_sta(&eng, al, 0, &cli, -78, -72, 10000ULL);
-	assert(zmeshd_roam_smoothed_dbm(e) == -72);
+	assert(zmeshd_roam_smoothed_dbm(e) == -72); /* weak-zone instant tracking follows -72 immediately */
 	assert(e->consecutive_weak_samples == 1U);
 	/* M3-R2 HARD COUNTER-PROOF: MUST NOT trigger weak roam on single mild transient dip! */
 	assert(!zmeshd_roam_is_sta_weak_ready(&eng, e, -78, -72, 10000ULL));
-	/* At -68 dBm (<= -72 + 6 dB = -66 dB!), node enters fast edge polling! */
+	/* At -72 dBm (<= -72 + 6 dB = -66 dB!), node enters fast edge polling! */
 	assert(zmeshd_roam_calc_node_poll_ms(&eng, 0U, al, -78, -72) == ZMESH_ROAM_POLL_FAST_MS);
 
 	/* Recovery samples -59 dBm reset consecutive_weak_samples & climb above edge zone -> steady polling */

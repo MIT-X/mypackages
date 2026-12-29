@@ -12,6 +12,14 @@
  */
 #include "zmesh_1905.h"
 #include "zmesh_mod_abi.h"
+#ifdef ZMESH_ZTE_ROOMPON
+#include "zte_roompon/zte_roompon.h"
+#endif
+
+#define ZTE_POLICY_VER       0x02U
+#define ZTE_POLICY_MSG       0x07U
+#define ZTE_POLICY_T_11R     0x4CU
+#define ZTE_POLICY_T_CNT     0x4DU
 
 #include <stdio.h>
 #include <string.h>
@@ -665,6 +673,27 @@ static uint16_t zte_bw_from_htmode(const char *htmode, uint16_t fallback)
 	return (fallback > 0U) ? fallback : 20U;
 }
 
+static zmesh_err_t zte_oem_send_ft(const struct zmesh_mod_host_api *host,
+				   const struct zmesh_node_ir *target, bool on)
+{
+	uint8_t b[3U + 6U + 4U + 4U];
+	size_t e = 9U;
+
+	if (!host || !host->is_controller || !host->send_cmdu_frag)
+		return ZMESH_ERR_UNSUPPORTED;
+	b[0] = ZMESH_TLV_VENDOR_SPECIFIC;
+	memcpy(b + 3, ZTE_OUI, 3U);
+	b[6] = ZTE_POLICY_VER;
+	b[7] = 0x00U;
+	b[8] = ZTE_POLICY_MSG;
+	e += zte_put_sub_u8(b + e, ZTE_POLICY_T_11R, on ? 1U : 0U);
+	e += zte_put_sub_u8(b + e, ZTE_POLICY_T_CNT, 1U);
+	zte_wr_be16(b + 1, (uint16_t)(e - 3U));
+	return host->send_cmdu_frag(host->host_ctx, target->al_mac,
+				    ZMESH_CMDU_MAP_POLICY_CFG_REQ, g_zte_mid++,
+				    0U, b, e) == 0 ? ZMESH_OK : ZMESH_ERR_IO;
+}
+
 static zmesh_err_t zte_oem_exec_action(const struct zmesh_mod_host_api *host,
 				       struct zmesh_node_ir *target,
 				       const struct zmesh_action_ir *act)
@@ -673,7 +702,18 @@ static zmesh_err_t zte_oem_exec_action(const struct zmesh_mod_host_api *host,
 	size_t len = 0U;
 	uint16_t mid;
 
-	if (!host || !host->send_l2 || !target || !act)
+	if (!host || !target || !act)
+		return ZMESH_ERR_INVAL;
+	if (act->kind == ZMESH_ACT_SYNC_FT)
+		return zte_oem_send_ft(host, target, act->ft_enable);
+#ifdef ZMESH_ZTE_ROOMPON
+	{
+		zmesh_err_t rrc = zte_roompon_exec_action(host, target, act);
+		if (rrc != ZMESH_ERR_UNSUPPORTED && rrc != ZMESH_ERR_NOENT)
+			return rrc;
+	}
+#endif
+	if (!host->send_l2)
 		return ZMESH_ERR_INVAL;
 	mid = host->next_mid ? host->next_mid(host->host_ctx) : g_zte_mid++;
 
@@ -771,7 +811,13 @@ static const struct zmesh_proto_ops g_zte_oem_ops = {
 	.lower_intent = zte_oem_lower_intent,
 	.lower_roam   = zte_oem_lower_roam,
 	.on_rx_cmdu   = zte_oem_on_rx_cmdu,
-	.exec_action  = zte_oem_exec_action
+	.exec_action  = zte_oem_exec_action,
+#ifdef ZMESH_ZTE_ROOMPON
+	.on_tick      = zte_roompon_tick,
+	.ipc_call     = zte_roompon_ipc,
+	.fill_pollfds = zte_roompon_fill_pollfds,
+	.on_pollfds   = zte_roompon_on_pollfds,
+#endif
 };
 
 static const struct zmesh_mod_desc g_zte_oem_desc = {

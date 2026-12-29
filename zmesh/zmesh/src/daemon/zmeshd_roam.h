@@ -79,9 +79,11 @@ struct zmesh_sta_track_entry {
 	/* M4: Two-phase Soft->Hard BTM & 45s->120s->1800s exponential backoff state */
 	uint64_t cooldown_until_ms;
 	uint8_t  reject_streak;
+	bool     reject_from_weak;
 	uint64_t critical_low_since_ms;
 	bool     btm_inflight;
 	bool     btm_was_hard;
+	bool     btm_from_weak;
 	uint64_t btm_sent_ms;
 	uint8_t  btm_target_bssid[6];
 	/* Anti-ping-pong: previous owner before the latest cross-node roam */
@@ -99,8 +101,8 @@ struct zmesh_sta_track_entry {
 		int8_t   dbm;
 		uint64_t ms;		/* 0 = free */
 	} meas[ZMESH_ROAM_MEAS_SLOTS];
-	uint64_t meas_round_ms;		/* Start of this round, 0 = none */
-	uint64_t meas_sent_ms;		/* Last request sent */
+	uint64_t meas_round_ms;		/* Start of this round of requests, 0 = none */
+	uint64_t meas_sent_ms;
 	struct {
 		uint8_t  op_class;
 		uint8_t  channel;
@@ -126,8 +128,8 @@ struct zmesh_roam_pin {
  * possible (the client does not support it).
  */
 typedef uint8_t (*zmesh_roam_meas_fn)(void *ctx, const uint8_t sta_mac[6],
-				      const uint8_t bssid[6], uint8_t op_class,
-				      uint8_t channel, const char *ssid);
+				   const uint8_t bssid[6], uint8_t op_class,
+				   uint8_t channel, const char *ssid);
 
 struct zmesh_node_tel_sched {
 	bool     policy_pushed;
@@ -193,20 +195,20 @@ struct zmeshd_roam_engine {
 	struct zmesh_roam_steer_plan plan_scratch[ZMESH_ROAM_MAX_PLANS_TICK];
 
 	/* Per-500ms token bucket (max 2 global, max 1 per source slot) */
-	/* Configurable roam timing (0 -> compile-time defaults) */
-	uint32_t                     assoc_grace_ms;
-	uint32_t                     accept_lock_ms;
-	uint32_t                     cooldown_ms;
-	uint32_t                     anti_pingpong_ms;
-	int8_t                       anti_pingpong_rssi;
-	uint32_t                     reject_backoff_ms;
-	uint8_t                      weak_samples;
-	bool                         cooldown_enable;
-	bool                         anti_pingpong;
-
 	uint64_t                     bucket_window_ms;
 	uint8_t                      bucket_global_used;
 	uint8_t                      bucket_slot_used[ZMESH_ROAM_ADJ_SLOTS];
+
+	/* Configurable roaming timing & anti-ping-pong parameters */
+	uint32_t                     assoc_grace_ms;
+	uint32_t                     accept_lock_ms;
+	uint8_t                      weak_samples;
+	bool                         cooldown_enable;
+	uint32_t                     cooldown_ms;
+	bool                         anti_pingpong;
+	uint32_t                     anti_pingpong_ms;
+	int8_t                       anti_pingpong_rssi;
+	uint32_t                     reject_backoff_ms;
 
 	/* Observability counters & 16-event circular trace */
 	uint64_t                     soft_btm_sent;
@@ -222,6 +224,7 @@ struct zmeshd_roam_engine {
 };
 
 void zmeshd_roam_init(struct zmeshd_roam_engine *eng);
+
 void zmeshd_roam_set_timing(struct zmeshd_roam_engine *eng,
 			    uint32_t assoc_grace_ms, uint32_t accept_lock_ms,
 			    uint8_t weak_samples, bool cooldown_enable,
@@ -271,7 +274,7 @@ int8_t zmeshd_roam_smoothed_dbm(const struct zmesh_sta_track_entry *e);
 int8_t zmeshd_roam_effective_weak_thr(const struct zmesh_sta_track_entry *e,
 				      int8_t thr_2g_dbm, int8_t thr_5g_dbm);
 
-/* True iff STA is genuinely weak (smoothed <= thr AND consecutive_weak_samples >= 2 AND past 8s grace) */
+/* True iff STA is genuinely weak (smoothed <= thr AND consecutive_weak_samples >= configured AND past grace) */
 bool zmeshd_roam_is_sta_weak_ready(const struct zmeshd_roam_engine *eng,
 				   const struct zmesh_sta_track_entry *e,
 				   int8_t thr_2g_dbm, int8_t thr_5g_dbm,

@@ -62,7 +62,7 @@ const env = {
 		resolveDefault: p => Promise.resolve(p) }),
 	view: { extend: o => o }, baseclass: { extend: o => o },
 	rpc: { declare: () => () => Promise.resolve({ ok: true }) },
-	form: { JSONMap }, dom: stub(), poll: stub(), uci: stub(), fs: stub(), request: stub(),
+	form: { JSONMap }, dom: stub(), poll: stub(), uci: stub(), fs: stub(), request: stub(), floorplan: stub(),
 	document: { getElementById: () => ({}), createElement: () => E('x', {}), createTextNode: s => s,
 		createElementNS: () => E('svg', {}), querySelector: () => null, body: stub(), head: stub() },
 	window: { setTimeout() {}, clearTimeout() {}, location: {}, addEventListener() {} }

@@ -16,13 +16,8 @@ return view.extend({
 	render: function(res) {
 		var cfg = res[0] || {};
 		var dash = res[1] || {};
-		var isAgent = (dash.role === 'agent' && cfg.role === 'agent');
+		var isAgent = (dash.role === 'agent' && (cfg.role === 'agent' || cfg.role === 'auto'));
 		var showTriband5gh = !!(dash.has_triband_5gh || (cfg.ssid_5gh && cfg.ssid_5gh.length > 0));
-		var localNode = null;
-		(dash.nodes || []).forEach(function(n) {
-			if (!localNode && n.node_id === dash.local_node_id)
-				localNode = n;
-		});
 
 		var enInput = E('input', { 'type': 'checkbox', 'checked': cfg.enabled ? 'checked' : null });
 		var archSel = E('select', { 'class': 'zmesh-select' }, [
@@ -34,13 +29,12 @@ return view.extend({
 		]);
 
 		var roleSel = E('select', { 'class': 'zmesh-select' }, [
-			E('option', { 'value': 'controller', 'selected': (!cfg.role || cfg.role === 'controller' || cfg.role === 'auto') ? 'selected' : null }, _('Controller (with local Wi-Fi)')),
+			E('option', { 'value': 'auto', 'selected': cfg.role === 'auto' ? 'selected' : null }, _('Auto Detect')),
+			E('option', { 'value': 'controller', 'selected': cfg.role === 'controller' ? 'selected' : null }, _('Controller (with local Wi-Fi)')),
 			E('option', { 'value': 'master', 'selected': cfg.role === 'master' ? 'selected' : null }, _('Wired Controller (manage agents only; keep local Wi-Fi unchanged)')),
 			E('option', { 'value': 'agent', 'selected': cfg.role === 'agent' ? 'selected' : null }, _('Agent Node'))
 		]);
 
-		var oemDirectChk = E('input', { 'type': 'checkbox', 'checked': cfg.oem_direct_pair !== false ? 'checked' : null });
-		var blindWanChk = E('input', { 'type': 'checkbox', 'checked': cfg.blind_plug_wan !== false ? 'checked' : null });
 		var fttrCascadeChk = E('input', { 'type': 'checkbox', 'checked': cfg.fttr_cascade === true ? 'checked' : null });
 		var disabledHint = E('div', { 'class': 'zmesh-banner zmesh-banner-warn', 'style': cfg.enabled ? 'display:none;' : '' }, [
 			E('span', {}, _('Mesh is currently disabled: saving will stop all Mesh daemon processes (zmeshd), using no resources and leaving native Wi-Fi/WPS untouched. Check “Enable Mesh” and save to start.'))
@@ -61,70 +55,6 @@ return view.extend({
 			E('option', { 'value': 'sae', 'selected': cfg.encryption === 'sae' ? 'selected' : null }, _('WPA3-SAE Personal Only')),
 			E('option', { 'value': 'psk2', 'selected': cfg.encryption === 'psk2' ? 'selected' : null }, _('WPA2-PSK (AES) Compatibility Mode (for legacy vendor agents)')),
 			E('option', { 'value': 'none', 'selected': cfg.encryption === 'none' ? 'selected' : null }, _('Open (No Encryption)'))
-		]);
-
-		function buildHtSelect(bandKey, curVal) {
-			var opts = [ E('option', { 'value': '', 'selected': !curVal ? 'selected' : null }, _('Follow Current (No Override)')) ];
-			var rad = null;
-			if (localNode && Array.isArray(localNode.radios)) {
-				localNode.radios.forEach(function(r) {
-					if (rad)
-						return;
-					var b = String(r.band || '').toLowerCase();
-					if (bandKey === '2g' && (b === '2g' || b === '2.4g'))
-						rad = r;
-					else if (bandKey === '5g' && b === '5g' && String(r.subband || '').toLowerCase() !== '5gh')
-						rad = r;
-				});
-			}
-			var caps = (rad && Array.isArray(rad.supported_htmodes)) ? rad.supported_htmodes : [];
-			function pick(list, fallback) {
-				if (!caps.length)
-					return fallback || list[0] || '';
-				for (var i = 0; i < list.length; i++)
-					if (caps.indexOf(list[i]) >= 0)
-						return list[i];
-				return '';
-			}
-			var seen = {};
-			function add(val, label) {
-				if (!val || seen[val])
-					return;
-				seen[val] = true;
-				opts.push(E('option', { 'value': val, 'selected': curVal === val ? 'selected' : null }, label));
-			}
-			if (bandKey === '2g') {
-				add(pick(['EHT20', 'HE20', 'HT20'], 'HE20'), '20 MHz');
-				add(pick(['EHT40', 'HE40', 'HT40'], 'HE40'), '40 MHz');
-			} else {
-				add(pick(['EHT20', 'HE20', 'VHT20'], 'HE20'), '20 MHz');
-				add(pick(['EHT40', 'HE40', 'VHT40'], 'HE40'), '40 MHz');
-				add(pick(['EHT80', 'HE80', 'VHT80'], 'HE80'), '80 MHz');
-				add(pick(['EHT160', 'HE160', 'VHT160'], 'HE160'), '160 MHz');
-				if (caps.indexOf('EHT320') >= 0)
-					add('EHT320', '320 MHz');
-			}
-			if (curVal && !seen[curVal]) {
-				seen[curVal] = true;
-				opts.push(E('option', { 'value': curVal, 'selected': 'selected' }, curVal));
-			}
-			return E('select', { 'class': 'zmesh-select' }, opts);
-		}
-		var ht2Sel = buildHtSelect('2g', cfg.band_2g_htmode || '');
-		var ht5Sel = buildHtSelect('5g', cfg.band_5g_htmode || '');
-		var ht5Sel5g = buildHtSelect('5g', cfg.band_5g_htmode || '');
-		ht5Sel.addEventListener('change', function() { ht5Sel5g.value = ht5Sel.value; });
-		ht5Sel5g.addEventListener('change', function() { ht5Sel.value = ht5Sel5g.value; });
-		var htHintText = _('160/320 MHz requires a compatible 5 GHz channel block; some devices or channels fall back to 80 MHz.');
-		var htHint = E('div', { 'class': 'zmesh-sub', 'style': 'font-size:11.5px;margin-top:2px;' }, htHintText);
-		var htHint5g = E('div', { 'class': 'zmesh-sub', 'style': 'font-size:11.5px;margin-top:2px;' }, htHintText);
-		var ht5RowMain = E('div', { 'class': 'zmesh-row', 'style': (cfg.smart_connect !== false ? '' : 'display:none;') }, [
-			E('label', {}, _('5G Channel Width')),
-			E('div', { 'style': 'display:flex;flex-direction:column;gap:4px;' }, [ ht5Sel, htHint ])
-		]);
-		var ht5Row5g = E('div', { 'class': 'zmesh-row', 'style': (cfg.smart_connect === false ? '' : 'display:none;') }, [
-			E('label', {}, _('5G Channel Width')),
-			E('div', { 'style': 'display:flex;flex-direction:column;gap:4px;' }, [ ht5Sel5g, htHint5g ])
 		]);
 
 		var default5gSsid = cfg.ssid_5g || ((cfg.ssid || 'ZMesh') + (cfg.essid_suffix || '-5G')).slice(0, 32);
@@ -179,7 +109,6 @@ return view.extend({
 				])
 			]),
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('5G Security Encryption')), enc5gSel ]),
-			ht5Row5g,
 			band5ghBox
 		]);
 
@@ -190,8 +119,6 @@ return view.extend({
 			encLabel.textContent = unified ? _('Security Encryption') : _('2.4G Security Encryption');
 			band5gBox.style.display = unified ? 'none' : 'flex';
 			band5ghBox.style.display = (!unified && showTriband5gh) ? 'flex' : 'none';
-			ht5RowMain.style.display = unified ? '' : 'none';
-			ht5Row5g.style.display = unified ? 'none' : '';
 			if (!unified) {
 				var cur2g = ssidInput.value.trim();
 				var cur5g = ssid5gInput.value.trim();
@@ -206,9 +133,30 @@ return view.extend({
 		}
 		scInput.addEventListener('change', syncSmartConnectUi);
 
+		var band2gChk = E('input', { 'type': 'checkbox', 'checked': cfg.band_2g_disabled ? null : 'checked' });
+		var band5gChk = E('input', { 'type': 'checkbox', 'checked': cfg.band_5g_disabled ? null : 'checked' });
+		function buildHtSelect(band, curVal) {
+			var opts = (band === '2g') ? [
+				[ '', _('Auto / Follow Node') ],
+				[ 'HE20', '20 MHz (HE20)' ],
+				[ 'HE40', '40 MHz (HE40)' ]
+			] : [
+				[ '', _('Auto / Follow Node') ],
+				[ 'HE40', '40 MHz (HE40)' ],
+				[ 'HE80', '80 MHz (HE80)' ],
+				[ 'HE160', '160 MHz (HE160)' ],
+				[ 'EHT160', '160 MHz (Wi-Fi 7 / EHT160)' ],
+				[ 'EHT320', '320 MHz (Wi-Fi 7 / EHT320)' ]
+			];
+			var sel = E('select', { 'class': 'zmesh-select' }, opts.map(function(o) {
+				return E('option', { 'value': o[0], 'selected': (curVal === o[0]) ? 'selected' : null }, o[1]);
+			}));
+			return sel;
+		}
+		var ht2Sel = buildHtSelect('2g', cfg.band_2g_htmode || '');
+		var ht5Sel = buildHtSelect('5g', cfg.band_5g_htmode || '');
 		var hiddenChk = E('input', { 'type': 'checkbox', 'checked': cfg.hidden ? 'checked' : null });
 
-		var mloChk = E('input', { 'type': 'checkbox', 'checked': cfg.mlo_enable !== false ? 'checked' : null });
 		var wifi5CompatChk = E('input', { 'type': 'checkbox', 'checked': cfg.wifi5_compat ? 'checked' : null });
 
 		var iotEn = E('input', { 'type': 'checkbox', 'checked': cfg.iot_enabled ? 'checked' : null });
@@ -222,7 +170,8 @@ return view.extend({
 			iotBox.style.display = iotEn.checked ? 'flex' : 'none';
 		});
 
-		var guestEn = E('input', { 'type': 'checkbox', 'checked': cfg.guest_enabled ? 'checked' : null });
+		var guestOk = cfg.guest_supported !== false;
+		var guestEn = E('input', { 'type': 'checkbox', 'checked': (guestOk && cfg.guest_enabled) ? 'checked' : null });
 		var guestSsid = E('input', { 'class': 'zmesh-input', 'type': 'text', 'value': cfg.guest_ssid || 'ZMesh-Guest' });
 		var guestKey = E('input', { 'class': 'zmesh-input', 'type': 'password', 'value': cfg.guest_key || '', 'placeholder': _('Leave empty for Open Guest Wi-Fi, or enter an 8~63 char passphrase') });
 		var guestDurSel = E('select', { 'class': 'zmesh-select' }, [
@@ -232,7 +181,7 @@ return view.extend({
 			E('option', { 'value': '8', 'selected': Number(cfg.guest_duration_hours) === 8 ? 'selected' : null }, _('Auto-off after 8 hours')),
 			E('option', { 'value': '24', 'selected': Number(cfg.guest_duration_hours) === 24 ? 'selected' : null }, _('Auto-off after 24 hours'))
 		]);
-		var guestBox = E('div', { 'style': 'display:' + (cfg.guest_enabled ? 'flex' : 'none') + ';flex-direction:column;gap:12px;' }, [
+		var guestBox = E('div', { 'style': 'display:' + (guestEn.checked ? 'flex' : 'none') + ';flex-direction:column;gap:12px;' }, [
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Guest Wi-Fi SSID')), guestSsid ]),
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Guest Wi-Fi Passphrase')), guestKey ]),
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Guest Auto-Off Timer')), guestDurSel ])
@@ -323,7 +272,7 @@ return view.extend({
 						E('th', {}, _('SSID')),
 						E('th', {}, _('Encryption')),
 						E('th', {}, _('Passphrase')),
-						E('th', {}, _('Isolate')),
+						E('th', { 'title': _('Devices on this network cannot reach each other over Wi-Fi') }, _('Isolate')),
 						E('th', {}, _('Action'))
 					])),
 					E('tbody', {}, rows)
@@ -336,27 +285,26 @@ return view.extend({
 			var lock = isFormLocked();
 			disabledHint.style.display = meshOn ? 'none' : '';
 			masterHint.style.display = (meshOn && roleSel.value === 'master') ? '' : 'none';
-			[ roleSel, blindWanChk ].forEach(function(el) {
-				if (!meshOn)
-					el.setAttribute('disabled', 'disabled');
-				else
-					el.removeAttribute('disabled');
-			});
+			if (!meshOn)
+				roleSel.setAttribute('disabled', 'disabled');
+			else
+				roleSel.removeAttribute('disabled');
 			[
-				archSel, oemDirectChk, ssidInput, keyInput, showPwd, encSel, scInput,
-				ht2Sel, ht5Sel, ht5Sel5g,
+				archSel, ssidInput, keyInput, showPwd, encSel, scInput,
+				band2gChk, band5gChk,
 				ssid5gInput, key5gInput, showPwd5g, enc5gSel,
 				ssid5ghInput, key5ghInput, showPwd5gh, enc5ghSel,
-				hiddenChk, mloChk, wifi5CompatChk, iotEn, iotSsid, iotKey,
+				ht2Sel, ht5Sel,
+				hiddenChk, wifi5CompatChk, iotEn, iotSsid, iotKey,
 				guestEn, guestSsid, guestKey, guestDurSel, addBssBtn
 			].forEach(function(el) {
-				if (lock)
+				if (lock || (el === guestEn && !guestOk))
 					el.setAttribute('disabled', 'disabled');
 				else
 					el.removeAttribute('disabled');
 			});
 			if (saveBtn)
-				saveBtn.textContent = meshOn ? (roleSel.value === 'agent' ? _('Save') : _('Save & Sync Mesh')) : _('Save (Stop Mesh Service)');
+				saveBtn.textContent = meshOn ? _('Save & Sync Mesh') : _('Save (Stop Mesh Service)');
 			renderBssSlots();
 		}
 
@@ -370,23 +318,22 @@ return view.extend({
 					enabled: wantOn,
 					arch_mode: archSel.value,
 					role: roleSel.value,
-					oem_direct_pair: oemDirectChk.checked,
-					blind_plug_wan: blindWanChk.checked,
 					fttr_cascade: fttrCascadeChk.checked,
 					ssid: ssidInput.value,
 					key: keyInput.value,
 					encryption: encSel.value,
-					band_2g_htmode: ht2Sel.value,
-					band_5g_htmode: ht5Sel.value,
 					ssid_5g: ssid5gInput.value,
 					key_5g: key5gInput.value,
 					encryption_5g: enc5gSel.value,
 					ssid_5gh: ssid5ghInput.value,
 					key_5gh: key5ghInput.value,
 					encryption_5gh: enc5ghSel.value,
+					band_2g_disabled: !band2gChk.checked,
+					band_5g_disabled: !band5gChk.checked,
+					band_2g_htmode: ht2Sel.value,
+					band_5g_htmode: ht5Sel.value,
 					hidden: hiddenChk.checked,
 					smart_connect: scInput.checked,
-					mlo_enable: mloChk.checked,
 					wifi5_compat: wifi5CompatChk.checked,
 					iot_enabled: iotEn.checked,
 					iot_ssid: iotSsid.value,
@@ -400,19 +347,17 @@ return view.extend({
 					saveBtn.removeAttribute('disabled');
 					if (r && r.ok === false)
 						ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || '') ]), 4000, 'danger');
+					else if (r && r.warning)
+						ui.addTimeLimitedNotification(null, E('p', {}, _('Partly applied:') + ' ' + r.warning), 6000, 'warning');
 					else if (!wantOn)
 						ui.addTimeLimitedNotification(null, E('p', {}, _('Mesh service disabled; background daemon stopped')), 3000, 'notice');
-					else if (r && r.role === 'agent')
-						ui.addTimeLimitedNotification(null, E('p', {}, _('Saved; wireless settings are delivered by the controller')), 3000, 'notice');
-					else if (r && Number(r.not_admitted || 0) > 0)
-						ui.addTimeLimitedNotification(null, E('p', {}, [ _('Settings saved, but ') + String(r.not_admitted) + _(' node(s) were skipped because they are not admitted yet. Open Pair on Mesh Nodes to authorize them.') ]), 6000, 'warning');
 					else
 						ui.addTimeLimitedNotification(null, E('p', {}, _('Mesh service started; Wi-Fi and topology settings saved and synced to online nodes')), 3000, 'notice');
 				}).catch(function() {
 					saveBtn.removeAttribute('disabled');
 				});
 			}
-		}, cfg.enabled ? (roleSel.value === 'agent' ? _('Save') : _('Save & Sync Mesh')) : _('Save (Stop Mesh Service)'));
+		}, cfg.enabled ? _('Save & Sync Mesh') : _('Save (Stop Mesh Service)'));
 
 		enInput.addEventListener('change', applyLockState);
 		roleSel.addEventListener('change', applyLockState);
@@ -421,7 +366,7 @@ return view.extend({
 		return E('div', { 'class': 'zmesh-root' }, [
 			disabledHint,
 			(isAgent && cfg.enabled) ? E('div', { 'class': 'zmesh-banner' }, [
-				E('span', {}, _('Currently in Agent mode; the Wi-Fi values below are delivered by the controller (read-only). To switch to Controller, change “Node Role” and save.'))
+				E('span', {}, _('Currently in Agent mode; wireless settings are synced by the controller. To switch to Controller, change “Node Role” and save.'))
 			]) : '',
 			masterHint,
 			E('div', { 'class': 'zmesh-card' }, [
@@ -436,20 +381,6 @@ return view.extend({
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Mesh Architecture')), archSel ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Node Role')), roleSel ]),
 					E('div', { 'class': 'zmesh-row' }, [
-						E('label', {}, _('Wireless Backhaul Pairing Support')),
-						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
-							oemDirectChk,
-							(' ' + _('Enable hidden wireless backhaul interface for button-pairing EasyMesh, TP-Link Mesh+, and ZTE agent nodes'))
-						])
-					]),
-					E('div', { 'class': 'zmesh-row' }, [
-						E('label', {}, _('Agent WAN Port Auto-Bridge')),
-						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
-							blindWanChk,
-							(' ' + _('When joining as an agent, automatically bridge the WAN port into br-lan if the uplink cable is plugged into WAN'))
-						])
-					]),
-					E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, _('FTTR Optical Cascade (Daisy-Chain)')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
 							fttrCascadeChk,
@@ -462,10 +393,22 @@ return view.extend({
 				E('div', { 'class': 'zmesh-head' }, [
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, _('Wireless Network Settings')),
-						E('div', { 'class': 'zmesh-sub' }, _('Configure Main Wi-Fi, IoT, and Guest networks; synced to joined agents upon saving'))
+						E('div', { 'class': 'zmesh-sub' }, _('Names, passphrases and encryption of the main Wi-Fi are also sent to the joined nodes. Hidden name, IoT and guest networks apply to this unit only'))
 					])
 				]),
 				E('div', { 'class': 'zmesh-form' }, [
+					E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, _('Wi-Fi Bands')),
+						E('div', { 'style': 'display:flex;flex-direction:column;gap:6px;' }, [
+							E('div', { 'style': 'display:flex;gap:18px;' }, [
+								E('label', { 'style': 'display:inline-flex;align-items:center;gap:6px;' }, [ band2gChk, '2.4G' ]),
+								E('label', { 'style': 'display:inline-flex;align-items:center;gap:6px;' }, [ band5gChk, '5G' ])
+							]),
+							E('div', { 'class': 'zmesh-sub' }, _('Applies to this unit and all nodes. To switch a band off on one node only, use the Nodes page.'))
+						])
+					]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('2.4G Default Channel Width')), ht2Sel ]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('5G Default Channel Width')), ht5Sel ]),
 					E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, _('Smart Connect (Dual-Band Merge)')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
@@ -482,33 +425,31 @@ return view.extend({
 						])
 					]),
 					E('div', { 'class': 'zmesh-row' }, [ encLabel, encSel ]),
-					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('2.4G Channel Width')), ht2Sel ]),
-					ht5RowMain,
 					band5gBox,
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Hide Main Wi-Fi SSID')), hiddenChk ]),
-					E('div', { 'class': 'zmesh-row' }, [
-						E('label', {}, 'Wi-Fi 7 MLO'),
-						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
-							mloChk,
-							(' ' + _('Enable Multi-Link Operation (MLO) for local Wi-Fi 7 radios and compatible agents'))
-						])
-					]),
 					E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, _('Wi-Fi 5 Compatibility Mode')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
 							wifi5CompatChk,
-							(' ' + _('Improve compatibility with legacy printers, cameras, and older NICs by disabling Wi-Fi 6/7 extensions and mandatory PMF'))
+							(' ' + _('For old printers and cameras: no Wi-Fi 6/7 on the IoT network and the additional networks. The main Wi-Fi is not changed'))
 						])
 					]),
 					E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, _('2.4G IoT Network')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
 							iotEn,
-							(' ' + _('Enable an isolated 2.4G WPA2-PSK network for 2.4G-only smart home devices'))
+							(' ' + _('Separate 2.4G WPA2-PSK network name for smart home devices without 5G. They are in the home network like all others'))
 						])
 					]),
 					iotBox,
-					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Guest Wi-Fi')), guestEn ]),
+					E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, _('Guest Wi-Fi')),
+						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+							guestEn,
+							(' ' + (guestOk ? _('Guests reach the Internet only, not the home network. Runs on this unit only, not on the nodes')
+								: _('Not available: this unit does not route (for example access point mode), so guests could not be kept out of the home network')))
+						])
+					]),
 					guestBox
 				])
 			]),
@@ -516,7 +457,7 @@ return view.extend({
 				E('div', { 'class': 'zmesh-head' }, [
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, _('Additional Wireless Networks (Multi-SSID)')),
-						E('div', { 'class': 'zmesh-sub' }, _('Add up to 4 additional wireless networks, synced to compatible Mesh agents on save'))
+						E('div', { 'class': 'zmesh-sub' }, _('Up to 4 more network names in the home network, on this unit only'))
 					]),
 					addBssBtn
 				]),

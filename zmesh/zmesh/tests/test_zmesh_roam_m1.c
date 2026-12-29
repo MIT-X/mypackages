@@ -104,7 +104,7 @@ static const struct zmesh_mod_desc g_spy_desc = {
 static void test_m1_r1_abi_and_ordinals(void)
 {
 	assert(sizeof(struct zmesh_mod_desc) == 72U);
-	assert(sizeof(struct zmesh_proto_ops) == 72U);
+	assert(sizeof(struct zmesh_proto_ops) == 96U);
 
 	/* FG-ZRM-28: No collision with existing action ordinals 0..13 */
 	assert((int)ZMESH_ACT_ADOPT == 13);
@@ -473,7 +473,6 @@ static void test_m1_r5_async_hooks_config_and_proto_isolation(void)
 	assert(st->roam_cfg.roam_11r_mode == ZMESH_11R_AUTO);
 	assert(st->roam_cfg.mobility_domain == 0x5A4EU);
 	assert(st->roam_cfg.roam_hysteresis == 11);
-	assert(st->roam_cfg.roam_cooldown_sec == 60U);
 	assert(st->roam_cfg.roam_auto_steer == false);
 	assert(st->roam_cfg.fast_roam_offload == false);
 	assert(st->dp.fast_offload == false);

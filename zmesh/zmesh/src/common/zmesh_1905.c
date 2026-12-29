@@ -6,6 +6,7 @@
 #include "zmesh_1905.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 const uint8_t ZMESH_1905_MCAST_MAC[6] = { 0x01, 0x80, 0xC2, 0x00, 0x00, 0x13 };
@@ -221,13 +222,104 @@ zmesh_err_t zmesh_ext_put_caps(struct zmesh_cmdu_writer *w,
 			   (uint16_t)(8U + blen + flen));
 }
 
+#define RADIO_STATE_LEN 42U
+
+zmesh_err_t zmesh_ext_parse_radio_state(const uint8_t *payload, size_t len,
+					struct zmesh_node_ir *node)
+{
+	size_t pos = 2U;
+	uint8_t n, i, k, kept = 0U;
+
+	if (!payload || !node || len < 2U || payload[0] != 1U)
+		return ZMESH_ERR_PARSE;
+	for (n = 0U; n < payload[1]; ++n) {
+		if (pos >= len || payload[pos] < RADIO_STATE_LEN ||
+		    pos + 1U + payload[pos] > len)
+			return ZMESH_ERR_PARSE;
+		pos += 1U + (size_t)payload[pos];
+	}
+
+	if (node->radio_count > ZMESH_MAX_RADIOS)
+		node->radio_count = ZMESH_MAX_RADIOS;
+	for (i = 0U; i < node->radio_count; ++i)
+		node->radios[i].present = false;
+	for (n = 0U, pos = 2U; n < payload[1]; ++n, pos += 1U + (size_t)payload[pos]) {
+		const uint8_t *p = payload + pos + 1U;
+		struct zmesh_radio_ir *r = NULL, old;
+		uint16_t v = p[15] & 0x3FU;
+
+		for (i = 0U; !r && i < node->radio_count; ++i)
+			if (!node->radios[i].present && memcmp(node->radios[i].ruid, p, 6U) == 0)
+				r = &node->radios[i];
+		for (i = 0U; !r && !zmesh_mac_is_zero(p + 6U) && i < node->radio_count; ++i)
+			if (!node->radios[i].present &&
+			    memcmp(node->radios[i].bssid, p + 6U, 6U) == 0)
+				r = &node->radios[i];
+		if (!r && node->radio_count < ZMESH_MAX_RADIOS) {
+			r = &node->radios[node->radio_count++];
+			memset(r, 0, sizeof(*r));
+		}
+		/* No room: the place of a radio not seen so far */
+		for (i = 0U; !r && i < node->radio_count; ++i) {
+			if (!node->radios[i].present) {
+				r = &node->radios[i];
+				memset(r, 0, sizeof(*r));
+			}
+		}
+		if (!r)
+			continue;
+		old = *r;
+		memset(r, 0, sizeof(*r));
+		(void)snprintf(r->ssid, sizeof(r->ssid), "%s", old.ssid);
+		(void)snprintf(r->ifname, sizeof(r->ifname), "%s", old.ifname);
+		r->nr_hash = old.nr_hash;
+		r->dialect = old.dialect;
+		r->max_nss = old.max_nss;
+		r->present = true;
+		memcpy(r->ruid, p, 6U);
+		memcpy(r->bssid, p + 6U, 6U);
+		r->bssid_verified = zmesh_is_verified_unicast_bssid(r->bssid);
+		r->band = p[12];
+		r->subband = p[13];
+		r->valid = v | ZMESH_RV_STATE;
+		r->up = (p[14] & 0x01U) != 0U;
+		r->disabled = (p[14] & 0x02U) != 0U;
+		if (v & ZMESH_RV_CHANNEL)
+			r->channel = p[16];
+		if (v & ZMESH_RV_BW) {
+			r->bw_mhz = get_be16(p + 17U);
+			zmesh_htmode_format(r->htmode, p[19], r->bw_mhz);
+		}
+		if (v & ZMESH_RV_TXPOWER)
+			r->txpower = (int8_t)p[20];
+		if (v & ZMESH_RV_UTIL)
+			r->chan_util_pct = (uint8_t)(((uint16_t)p[21] * 100U + 127U) / 255U);
+		if (v & ZMESH_RV_STA)
+			r->sta_count = get_be16(p + 22U);
+		r->modes = get_be32(p + 24U);
+		r->chans = ((uint64_t)get_be32(p + 28U) << 32) | get_be32(p + 32U);
+		r->cfg_known = true;
+		r->cfg_channel = p[36];
+		zmesh_htmode_format(r->cfg_htmode, p[37], get_be16(p + 38U));
+		r->cfg_txpower = (int8_t)p[40];
+		r->cfg_err = p[41];
+	}
+	/* The list is complete: radios it does not have are gone */
+	for (i = 0U, k = node->radio_count; i < k; ++i) {
+		if (!node->radios[i].present)
+			continue;
+		if (kept != i)
+			node->radios[kept] = node->radios[i];
+		kept++;
+	}
+	node->radio_count = kept;
+	return ZMESH_OK;
+}
+
 zmesh_err_t zmesh_ext_put_intent(struct zmesh_cmdu_writer *w,
 				 const struct zmesh_intent_ir *intent, uint8_t flags)
 {
-	/* Fixed part (tx_id 4 + akm/ch2g/ch5g/roam 4) + SSID(1+32) + PSK(1+64)
-	 * + optional per-band section (n_bands + up to 3 x {band + SSID(1+32) +
-	 * PSK(1+64) + akm}) for split-band credentials (2.4G, 5G, 5GH/6G). */
-	uint8_t body[8 + 33 + 65 + 1 + 3U * (1 + 33 + 65 + 1)];
+	uint8_t body[8 + 33 + 65 + 1 + ZMESH_EXT_MAX_BAND_CREDS * (1 + 33 + 65 + 1)];
 	size_t slen, plen;
 	uint8_t rflags = 0U;
 	size_t off = 0U;
@@ -261,20 +353,35 @@ zmesh_err_t zmesh_ext_put_intent(struct zmesh_cmdu_writer *w,
 		memcpy(body + off, intent->passphrase, plen);
 		off += plen;
 	}
+	if (intent->n_band_creds > 0U && intent->n_band_creds <= ZMESH_EXT_MAX_BAND_CREDS) {
+		uint8_t bi;
 
-	/* Optional per-band credential section (ZMesh-Ext v1.3): only emitted
-	 * for split-band intents so band-specific SSID/PSK/AKM reach the peer
-	 * instead of being smeared as the primary (2.4 GHz) credentials on
-	 * every radio. Legacy peers parse the fixed prefix, ignore the
-	 * appended bytes and behave exactly as before; peers on old
-	 * controllers see no section and keep the single-credential path. */
-	if (intent->split_band) {
-		uint8_t  bbit[3];
+		body[off++] = intent->n_band_creds;
+		for (bi = 0U; bi < intent->n_band_creds; ++bi) {
+			const struct zmesh_intent_band_cred *bc = &intent->band_creds[bi];
+
+			body[off++] = bc->band_bit;
+			slen = strnlen(bc->ssid, 32U);
+			body[off++] = (uint8_t)slen;
+			if (slen > 0U) {
+				memcpy(body + off, bc->ssid, slen);
+				off += slen;
+			}
+			plen = strnlen(bc->passphrase, 64U);
+			body[off++] = (uint8_t)plen;
+			if (plen > 0U) {
+				memcpy(body + off, bc->passphrase, plen);
+				off += plen;
+			}
+			body[off++] = bc->akm_mask;
+		}
+	} else if (intent->split_band) {
+		uint8_t bbit[3];
 		const char *bssid[3];
 		const char *bpass[3];
-		uint8_t  bakm[3];
-		uint8_t  nband = 0U;
-		uint8_t  bi;
+		uint8_t bakm[3];
+		uint8_t nband = 0U;
+		uint8_t bi;
 		bool has_5g = (intent->ssid_5g[0] != '\0' ||
 			       intent->passphrase_5g[0] != '\0' ||
 			       intent->akm_mask_5g != 0U);
@@ -282,21 +389,20 @@ zmesh_err_t zmesh_ext_put_intent(struct zmesh_cmdu_writer *w,
 				intent->passphrase_5gh[0] != '\0' ||
 				intent->akm_mask_5gh != 0U);
 
-		bbit[nband]  = 0U; /* 2.4G */
+		bbit[nband]  = 0U;
 		bssid[nband] = intent->ssid;
 		bpass[nband] = intent->passphrase;
 		bakm[nband]  = intent->akm_mask;
 		nband++;
-
 		if (has_5g) {
-			bbit[nband]  = 1U; /* 5G */
+			bbit[nband]  = 1U;
 			bssid[nband] = intent->ssid_5g[0] ? intent->ssid_5g : intent->ssid;
 			bpass[nband] = intent->passphrase_5g[0] ? intent->passphrase_5g : intent->passphrase;
 			bakm[nband]  = intent->akm_mask_5g ? intent->akm_mask_5g : intent->akm_mask;
 			nband++;
 		}
 		if (has_5gh) {
-			bbit[nband]  = 2U; /* 5GH / 6G */
+			bbit[nband]  = 2U;
 			bssid[nband] = intent->ssid_5gh[0] ? intent->ssid_5gh : intent->ssid;
 			bpass[nband] = intent->passphrase_5gh[0] ? intent->passphrase_5gh : intent->passphrase;
 			bakm[nband]  = intent->akm_mask_5gh ? intent->akm_mask_5gh : intent->akm_mask;
@@ -304,7 +410,7 @@ zmesh_err_t zmesh_ext_put_intent(struct zmesh_cmdu_writer *w,
 		}
 		body[off++] = nband;
 		for (bi = 0U; bi < nband; ++bi) {
-			body[off++] = bbit[bi]; /* band_bit: 0=2.4G, 1=5G, 2=5GH/6G */
+			body[off++] = bbit[bi];
 			slen = strnlen(bssid[bi], 32U);
 			body[off++] = (uint8_t)slen;
 			if (slen > 0U) {
@@ -448,197 +554,6 @@ zmesh_err_t zmesh_ext_put_telemetry(struct zmesh_cmdu_writer *w,
 	return put_ext_tlv(w, ZMESH_EXT_SUB_TELEMETRY, flags, body, (uint16_t)sizeof(body));
 }
 
-zmesh_err_t zmesh_ext_put_led_ctrl(struct zmesh_cmdu_writer *w, uint8_t mode,
-				   uint16_t seconds, uint8_t flags)
-{
-	uint8_t body[3];
-
-	body[0] = mode;
-	put_be16(body + 1, seconds);
-	return put_ext_tlv(w, ZMESH_EXT_SUB_LED_CTRL, flags, body, (uint16_t)sizeof(body));
-}
-
-zmesh_err_t zmesh_ext_put_node_reboot(struct zmesh_cmdu_writer *w, uint8_t delay_sec,
-				      uint8_t flags)
-{
-	uint8_t body[1];
-
-	body[0] = delay_sec;
-	return put_ext_tlv(w, ZMESH_EXT_SUB_NODE_REBOOT, flags, body, 1U);
-}
-
-zmesh_err_t zmesh_ext_put_fw_upgrade(struct zmesh_cmdu_writer *w, uint8_t keep_cfg,
-				     uint32_t size, const uint8_t sha256[32],
-				     const char *url, uint8_t flags)
-{
-	uint8_t body[38 + 192];
-	size_t ulen;
-
-	if (!url || !sha256)
-		return ZMESH_ERR_INVAL;
-	ulen = strnlen(url, 191U);
-	body[0] = keep_cfg ? 1U : 0U;
-	put_be32(body + 1, size);
-	memcpy(body + 5, sha256, 32U);
-	body[37] = (uint8_t)ulen;
-	if (ulen > 0U)
-		memcpy(body + 38, url, ulen);
-	return put_ext_tlv(w, ZMESH_EXT_SUB_FW_UPGRADE, flags, body,
-			   (uint16_t)(38U + ulen));
-}
-
-zmesh_err_t zmesh_ext_put_fw_status(struct zmesh_cmdu_writer *w, uint8_t stage,
-				    uint8_t err_code, const char *msg, uint8_t flags)
-{
-	uint8_t body[3 + 96];
-	size_t mlen = msg ? strnlen(msg, 95U) : 0U;
-
-	body[0] = stage;
-	body[1] = err_code;
-	body[2] = (uint8_t)mlen;
-	if (mlen > 0U)
-		memcpy(body + 3, msg, mlen);
-	return put_ext_tlv(w, ZMESH_EXT_SUB_FW_STATUS, flags, body,
-			   (uint16_t)(3U + mlen));
-}
-
-bool zmesh_ext_parse_led_ctrl(const uint8_t *payload, size_t len,
-			      uint8_t *mode_out, uint16_t *seconds_out)
-{
-	if (!payload || len < 3U)
-		return false;
-	if (mode_out)
-		*mode_out = payload[0];
-	if (seconds_out)
-		*seconds_out = (uint16_t)(((uint16_t)payload[1] << 8) | payload[2]);
-	return true;
-}
-
-bool zmesh_ext_parse_node_reboot(const uint8_t *payload, size_t len,
-				 uint8_t *delay_out)
-{
-	if (!payload || len < 1U)
-		return false;
-	if (delay_out)
-		*delay_out = payload[0];
-	return true;
-}
-
-zmesh_err_t zmesh_ext_parse_fw_upgrade(const uint8_t *payload, size_t len,
-				       uint8_t *keep_out, uint32_t *size_out,
-				       uint8_t sha_out[32], char *url_out, size_t url_cap)
-{
-	size_t ulen;
-
-	if (!payload || len < 38U)
-		return ZMESH_ERR_PARSE;
-	ulen = payload[37];
-	if (ulen > len - 38U || (url_out && ulen >= url_cap))
-		return ZMESH_ERR_NOSPC;
-	if (keep_out)
-		*keep_out = payload[0] ? 1U : 0U;
-	if (size_out)
-		*size_out = get_be32(payload + 1);
-	if (sha_out)
-		memcpy(sha_out, payload + 5, 32U);
-	if (url_out) {
-		if (ulen > 0U)
-			memcpy(url_out, payload + 38, ulen);
-		url_out[ulen] = '\0';
-	}
-	return ZMESH_OK;
-}
-
-bool zmesh_ext_parse_fw_status(const uint8_t *payload, size_t len,
-			       uint8_t *stage_out, uint8_t *err_out,
-			       char *msg_out, size_t msg_cap)
-{
-	size_t mlen;
-
-	if (!payload || len < 3U)
-		return false;
-	mlen = payload[2];
-	if (mlen > len - 3U)
-		mlen = len - 3U;
-	if (stage_out)
-		*stage_out = payload[0];
-	if (err_out)
-		*err_out = payload[1];
-	if (msg_out && msg_cap > 0U) {
-		if (mlen >= msg_cap)
-			mlen = msg_cap - 1U;
-		if (mlen > 0U)
-			memcpy(msg_out, payload + 3, mlen);
-		msg_out[mlen] = '\0';
-	}
-	return true;
-}
-
-void zmesh_read_os_version(char *out, size_t out_sz)
-{
-	FILE *fp;
-	char line[192];
-	char id[48] = "", rel[48] = "", rev[48] = "";
-
-	if (!out || out_sz == 0U)
-		return;
-	out[0] = '\0';
-	fp = fopen("/etc/openwrt_release", "r");
-	if (fp) {
-		while (fgets(line, sizeof(line), fp)) {
-			char *p, *q;
-			size_t n;
-			p = strchr(line, '=');
-			if (!p)
-				continue;
-			*p++ = '\0';
-			p[strcspn(p, "\r\n")] = '\0';
-			if (p[0] == '\'' || p[0] == '"') {
-				q = p + 1;
-				n = strlen(q);
-				if (n > 0U && (q[n - 1U] == '\'' || q[n - 1U] == '"'))
-					q[n - 1U] = '\0';
-				p = q;
-			}
-			if (strcmp(line, "DISTRIB_DESCRIPTION") == 0) {
-				(void)snprintf(out, out_sz, "%s", p);
-				fclose(fp);
-				return;
-			} else if (strcmp(line, "DISTRIB_ID") == 0) {
-				(void)snprintf(id, sizeof(id), "%s", p);
-			} else if (strcmp(line, "DISTRIB_RELEASE") == 0) {
-				(void)snprintf(rel, sizeof(rel), "%s", p);
-			} else if (strcmp(line, "DISTRIB_REVISION") == 0) {
-				(void)snprintf(rev, sizeof(rev), "%s", p);
-			}
-		}
-		fclose(fp);
-	}
-	if (id[0] || rel[0] || rev[0]) {
-		(void)snprintf(out, out_sz, "%s %s %s", id, rel, rev);
-		return;
-	}
-	fp = fopen("/etc/openwrt_version", "r");
-	if (fp) {
-		if (fgets(line, sizeof(line), fp)) {
-			line[strcspn(line, "\r\n")] = '\0';
-			(void)snprintf(out, out_sz, "%s", line);
-		}
-		fclose(fp);
-	}
-}
-
-
-zmesh_err_t zmesh_ext_put_wsc_reject(struct zmesh_cmdu_writer *w,
-				     uint8_t reason, uint8_t wps_gate, uint8_t flags)
-{
-	uint8_t body[2];
-
-	body[0] = reason;
-	body[1] = wps_gate ? 1U : 0U;
-	return put_ext_tlv(w, ZMESH_EXT_SUB_WSC_REJECT, flags, body, (uint16_t)sizeof(body));
-}
-
 const uint8_t *zmesh_ext_find_sub(const struct zmesh_tlv_index *tlvs,
 				  zmesh_ext_subtype_t sub,
 				  uint8_t *flags_out, size_t *payload_len_out)
@@ -732,60 +647,45 @@ zmesh_err_t zmesh_ext_parse_intent(const uint8_t *payload, size_t len,
 	plen = payload[off++];
 	if (plen > 64U || off + plen > len)
 		return ZMESH_ERR_PARSE;
-	if (plen > 0U) {
+	if (plen > 0U)
 		memcpy(out->passphrase, payload + off, plen);
-		off += plen;
-	}
 	out->passphrase[plen] = '\0';
+	off += plen;
 
-	/* Optional per-band credential trailer (ZMesh-Ext v1.3 split-band). */
+	out->n_band_creds = 0U;
 	if (off < len) {
-		uint8_t nband = payload[off++];
-		uint8_t bi;
+		uint8_t n = payload[off++];
+		uint8_t got = 0U;
 
-		if (nband == 0U || nband > 3U)
-			return ZMESH_ERR_PARSE;
-		out->split_band = true;
-		for (bi = 0U; bi < nband; ++bi) {
-			uint8_t band_bit, bakm;
-			size_t bslen, bplen;
-			char tmp_ssid[33];
-			char tmp_pass[65];
+		if (n >= 1U && n <= ZMESH_EXT_MAX_BAND_CREDS) {
+			while (got < n) {
+				struct zmesh_intent_band_cred *bc = &out->band_creds[got];
+				uint8_t bslen, bpslen;
 
-			if (off + 2U > len)
-				return ZMESH_ERR_PARSE;
-			band_bit = payload[off++];
-			bslen = payload[off++];
-			if (bslen > 32U || off + bslen + 1U > len)
-				return ZMESH_ERR_PARSE;
-			memset(tmp_ssid, 0, sizeof(tmp_ssid));
-			if (bslen > 0U) {
-				memcpy(tmp_ssid, payload + off, bslen);
+				if (off + 4U > len)
+					break;
+				bc->band_bit = payload[off++];
+				if (bc->band_bit > 2U)
+					break;
+				bslen = payload[off++];
+				if (bslen > 32U || off + bslen + 2U > len)
+					break;
+				if (bslen > 0U)
+					memcpy(bc->ssid, payload + off, bslen);
+				bc->ssid[bslen] = '\0';
 				off += bslen;
+				bpslen = payload[off++];
+				if (bpslen > 64U || off + bpslen + 1U > len)
+					break;
+				if (bpslen > 0U)
+					memcpy(bc->passphrase, payload + off, bpslen);
+				bc->passphrase[bpslen] = '\0';
+				off += bpslen;
+				bc->akm_mask = payload[off++];
+				got++;
 			}
-			bplen = payload[off++];
-			if (bplen > 64U || off + bplen + 1U > len)
-				return ZMESH_ERR_PARSE;
-			memset(tmp_pass, 0, sizeof(tmp_pass));
-			if (bplen > 0U) {
-				memcpy(tmp_pass, payload + off, bplen);
-				off += bplen;
-			}
-			bakm = payload[off++];
-
-			if (band_bit == 0U) {
-				memcpy(out->ssid, tmp_ssid, sizeof(out->ssid));
-				memcpy(out->passphrase, tmp_pass, sizeof(out->passphrase));
-				out->akm_mask = bakm;
-			} else if (band_bit == 1U) {
-				memcpy(out->ssid_5g, tmp_ssid, sizeof(out->ssid_5g));
-				memcpy(out->passphrase_5g, tmp_pass, sizeof(out->passphrase_5g));
-				out->akm_mask_5g = bakm;
-			} else if (band_bit == 2U) {
-				memcpy(out->ssid_5gh, tmp_ssid, sizeof(out->ssid_5gh));
-				memcpy(out->passphrase_5gh, tmp_pass, sizeof(out->passphrase_5gh));
-				out->akm_mask_5gh = bakm;
-			}
+			if (got == n)
+				out->n_band_creds = got;
 		}
 	}
 	return ZMESH_OK;
@@ -1038,165 +938,6 @@ zmesh_err_t zmesh_1905_build_discovery(uint8_t *buf, size_t cap, size_t *out_len
 	return zmesh_cmdu_finish(&w, out_len);
 }
 
-static size_t build_zte_dev_iden_ext_val(uint8_t vbuf[256],
-					 const uint8_t al_mac[6],
-					 const char *model,
-					 const char *market_sign)
-{
-	static const uint8_t zte_oui[3] = { 0x00U, 0x19U, 0xC6U };
-	const char *mdl = (model && model[0]) ? model : "ZMesh";
-	const char *msign = (market_sign && market_sign[0]) ? market_sign : "8000";
-	size_t mlen = strnlen(mdl, 48U);
-	size_t slen = strnlen(msign, 15U);
-	size_t voff = 0U, sub40_hdr, sub40_start;
-
-	memcpy(vbuf, zte_oui, 3U);
-	vbuf[3] = 0x02U;
-	vbuf[4] = 0x00U;
-	vbuf[5] = 0x09U;
-	voff = 6U;
-
-	/* Sub-TLV 0x40 (VendorDevIdenExt): match the stock ZTE layout seen
-	 * from a BE3600 Pro 0x0007: serial[128], empty string, model, "ZTE",
-	 * market_sign, empty string, BE32 0x00000080, then 9 reserved zero
-	 * bytes.  Stock model names are 12 bytes, giving a 165-byte payload;
-	 * pad shorter model names with zeros so the outer value is 180 bytes. */
-	sub40_hdr = voff;
-	vbuf[voff++] = 0x40U;
-	voff += 2U; /* reserve 2B BE sub-length */
-	sub40_start = voff;
-
-	memset(vbuf + voff, 0, 128U);
-	(void)snprintf((char *)(vbuf + voff), 64U, "ZWRT%02X%02X%02X%02X%02X%02X",
-		       al_mac[0], al_mac[1], al_mac[2],
-		       al_mac[3], al_mac[4], al_mac[5]);
-	voff += 128U;
-
-	vbuf[voff++] = 0x00U; /* str[0]: "" */
-	vbuf[voff++] = (uint8_t)mlen;
-	memcpy(vbuf + voff, mdl, mlen);
-	voff += mlen;
-	vbuf[voff++] = 3U; /* str[2]: "ZTE" */
-	memcpy(vbuf + voff, "ZTE", 3U);
-	voff += 3U;
-	vbuf[voff++] = (uint8_t)slen;
-	memcpy(vbuf + voff, msign, slen);
-	voff += slen;
-	vbuf[voff++] = 0x00U; /* str[4]: "" */
-	put_be32(vbuf + voff, 0x00000080U);
-	voff += 4U;
-	memset(vbuf + voff, 0, 9U); /* stock reserved tail */
-	voff += 9U;
-	while (voff - sub40_start < 165U)
-		vbuf[voff++] = 0x00U;
-
-	put_be16(vbuf + sub40_hdr + 1U, (uint16_t)(voff - sub40_start));
-
-	/* Sub-TLV 0x41 (DeviceVersion): stock BE3600 reports 03 02 01. */
-	vbuf[voff++] = 0x41U;
-	put_be16(vbuf + voff, 3U);
-	voff += 2U;
-	vbuf[voff++] = 0x03U;
-	vbuf[voff++] = 0x02U;
-	vbuf[voff++] = 0x01U;
-	return voff;
-}
-
-/* A stock ZTE peer expects the first vendor-specific TLV to be 00:19:C6.
- * Keep our own ZMesh-Ext (02:5A:4D) TLV behind it when inserting the ZTE
- * DevIdenExt block, instead of appending after it. */
-static size_t find_zmesh_ext_vendor_tlv(const uint8_t *buf, size_t start, size_t end)
-{
-	static const uint8_t zmesh_ext_oui[3] = {
-		ZMESH_EXT_OUI_0, ZMESH_EXT_OUI_1, ZMESH_EXT_OUI_2
-	};
-	size_t pos = start;
-
-	while (pos + 3U <= end) {
-		uint8_t tt = buf[pos];
-		uint16_t tl = get_be16(buf + pos + 1U);
-
-		if (tt == ZMESH_TLV_EOM)
-			break;
-		if ((size_t)tl > end - pos - 3U)
-			break;
-		if (tt == ZMESH_TLV_VENDOR_SPECIFIC && tl >= 3U &&
-		    memcmp(buf + pos + 3U, zmesh_ext_oui, 3U) == 0)
-			return pos;
-		pos += 3U + (size_t)tl;
-	}
-	return end;
-}
-
-zmesh_err_t zmesh_1905_put_zte_dev_iden_ext(struct zmesh_cmdu_writer *w,
-					    const uint8_t al_mac[6],
-					    const char *model,
-					    const char *market_sign)
-{
-	uint8_t vbuf[256];
-	size_t vlen;
-
-	if (!w || !al_mac)
-		return ZMESH_ERR_INVAL;
-	vlen = build_zte_dev_iden_ext_val(vbuf, al_mac, model, market_sign);
-	return zmesh_cmdu_put_tlv(w, ZMESH_TLV_VENDOR_SPECIFIC, vbuf, (uint16_t)vlen);
-}
-
-zmesh_err_t zmesh_1905_append_zte_dev_iden_ext_tlv(uint8_t *tlv_buf, size_t cap,
-						   size_t *tlv_len_io,
-						   const uint8_t al_mac[6],
-						   const char *model,
-						   const char *market_sign)
-{
-	uint8_t vbuf[256];
-	size_t vlen, cur, insert_at;
-
-	if (!tlv_buf || !tlv_len_io || !al_mac)
-		return ZMESH_ERR_INVAL;
-	vlen = build_zte_dev_iden_ext_val(vbuf, al_mac, model, market_sign);
-	cur = *tlv_len_io;
-	if (cur + 3U + vlen > cap)
-		return ZMESH_ERR_NOSPC;
-	insert_at = find_zmesh_ext_vendor_tlv(tlv_buf, 0U, cur);
-	memmove(tlv_buf + insert_at + 3U + vlen, tlv_buf + insert_at,
-		cur - insert_at);
-	tlv_buf[insert_at] = ZMESH_TLV_VENDOR_SPECIFIC;
-	put_be16(tlv_buf + insert_at + 1U, (uint16_t)vlen);
-	memcpy(tlv_buf + insert_at + 3U, vbuf, vlen);
-	*tlv_len_io = cur + 3U + vlen;
-	return ZMESH_OK;
-}
-
-zmesh_err_t zmesh_1905_append_zte_dev_iden_ext(uint8_t *cmdu_buf, size_t cap,
-					       size_t *len_io,
-					       const uint8_t al_mac[6],
-					       const char *model,
-					       const char *market_sign)
-{
-	uint8_t vbuf[256];
-	size_t vlen, cur, eom_at, insert_at;
-
-	if (!cmdu_buf || !len_io || !al_mac)
-		return ZMESH_ERR_INVAL;
-	cur = *len_io;
-	if (cur < 8U + 3U ||
-	    cmdu_buf[cur - 3U] != 0x00U || cmdu_buf[cur - 2U] != 0x00U ||
-	    cmdu_buf[cur - 1U] != 0x00U)
-		return ZMESH_ERR_INVAL;
-	vlen = build_zte_dev_iden_ext_val(vbuf, al_mac, model, market_sign);
-	if (cur + 3U + vlen > cap)
-		return ZMESH_ERR_NOSPC;
-	eom_at = cur - 3U;
-	insert_at = find_zmesh_ext_vendor_tlv(cmdu_buf, ZMESH_1905_HDR_LEN, eom_at);
-	memmove(cmdu_buf + insert_at + 3U + vlen, cmdu_buf + insert_at,
-		cur - insert_at); /* move following TLVs and EOM */
-	cmdu_buf[insert_at] = ZMESH_TLV_VENDOR_SPECIFIC;
-	put_be16(cmdu_buf + insert_at + 1U, (uint16_t)vlen);
-	memcpy(cmdu_buf + insert_at + 3U, vbuf, vlen);
-	*len_io = cur + 3U + vlen;
-	return ZMESH_OK;
-}
-
 zmesh_err_t zmesh_1905_build_topo_query(uint8_t *buf, size_t cap, size_t *out_len,
 					uint16_t mid)
 {
@@ -1230,6 +971,106 @@ static struct zmesh_radio_ir *find_or_add_radio(struct zmesh_node_ir *node,
 	memcpy(node->radios[i].ruid, ruid, 6U);
 	node->radios[i].present = true;
 	return &node->radios[i];
+}
+
+static const char g_gen_name[4][4] = { "HT", "VHT", "HE", "EHT" };
+
+bool zmesh_htmode_parse(const char *htmode, uint8_t *gen, uint16_t *width)
+{
+	unsigned long w;
+	uint8_t g;
+
+	for (g = 0U; htmode && g < 4U; ++g) {
+		size_t l = strlen(g_gen_name[g]);
+
+		if (strncmp(htmode, g_gen_name[g], l) != 0)
+			continue;
+		w = strtoul(htmode + l, NULL, 10);
+		if (w != 20UL && w != 40UL && w != 80UL && w != 160UL && w != 320UL)
+			return false;
+		*gen = g;
+		*width = (uint16_t)w;
+		return true;
+	}
+	return false;
+}
+
+void zmesh_htmode_format(char out[12], uint8_t gen, uint16_t width)
+{
+	out[0] = '\0';
+	if (gen < 4U && width != 0U)
+		(void)snprintf(out, 12U, "%s%u", g_gen_name[gen], (unsigned)width);
+}
+
+bool zmesh_chan_width_ok(uint64_t chans, uint8_t band, uint8_t ch, uint16_t width)
+{
+	int bit = zmesh_chan_bit(band, ch), base = 0, end = 59, n = width / 20, i;
+
+	if (bit < 0 || n < 1 || (chans & (1ULL << bit)) == 0U)
+		return false;
+	if (band == 0U)
+		return width <= 40U;
+	if (band == 1U) {
+		/* 36-64, 100-144, 149-177: a block does not cross them */
+		base = (bit < 8) ? 0 : (bit < 20) ? 8 : 20;
+		end  = (bit < 8) ? 8 : (bit < 20) ? 20 : 28;
+	}
+	base += (bit - base) / n * n;
+	if (base + n > end)
+		return false;
+	for (i = base; i < base + n; ++i) {
+		if ((chans & (1ULL << i)) == 0U)
+			return false;
+	}
+	return true;
+}
+
+zmesh_err_t zmesh_radio_cfg_check(const struct zmesh_radio_ir *r, uint8_t set, uint8_t ch,
+				  const char *htmode)
+{
+	uint16_t width = 0U;
+	uint8_t gen = 0U, i;
+	bool mode = zmesh_htmode_parse(htmode, &gen, &width);
+
+	if ((set & (ZMESH_SET_CHANNEL | ZMESH_SET_HTMODE)) == 0U)
+		return ZMESH_OK;
+	if ((set & ZMESH_SET_HTMODE) != 0U) {
+		if (!mode)
+			return ZMESH_ERR_MODE;
+		if (r->modes == 0U)
+			return ZMESH_ERR_NOT_READY;
+		for (i = 0U; width > (20U << i); ++i)
+			;
+		if ((r->modes & ZMESH_MODE_BIT(gen, i)) == 0U)
+			return ZMESH_ERR_MODE;
+	}
+	if (ch == 0U)
+		return ZMESH_OK;
+	if (r->chans == 0U)
+		return ZMESH_ERR_NOT_READY;
+	if ((set & ZMESH_SET_CHANNEL) != 0U && !zmesh_chan_width_ok(r->chans, r->band, ch, 20U))
+		return ZMESH_ERR_CHANNEL;
+	if (mode && !zmesh_chan_width_ok(r->chans, r->band, ch, width))
+		return ((set & ZMESH_SET_HTMODE) != 0U) ? ZMESH_ERR_MODE : ZMESH_ERR_CHANNEL;
+	return ZMESH_OK;
+}
+
+bool zmesh_is_valid_primary_channel(uint8_t band, uint8_t ch)
+{
+	if (ch == 0U)
+		return false;
+	if (band == 0U)
+		return ch >= 1U && ch <= 14U;
+	if (band == 2U)
+		return ch == 2U || (ch >= 1U && ch <= 233U && ((ch - 1U) % 4U) == 0U);
+	/* 5 GHz IEEE 802.11 20 MHz primary channels (exclude 80/160 MHz centers like 42/50/58/114) */
+	if (ch >= 36U && ch <= 64U)
+		return ((ch - 36U) % 4U) == 0U;
+	if (ch >= 100U && ch <= 144U)
+		return ((ch - 100U) % 4U) == 0U;
+	if (ch >= 149U && ch <= 177U)
+		return ((ch - 149U) % 4U) == 0U;
+	return false;
 }
 
 static uint16_t opclass_to_bw_mhz(uint8_t oc)
@@ -1268,38 +1109,55 @@ static uint8_t mtype_ht_rank(uint16_t mtype)
 	return 0U;
 }
 
+/* mtype: IEEE 1905.1 media type, 0 = not given (the generation stays what it is) */
 static void fill_radio_htmode(struct zmesh_radio_ir *r, uint16_t mtype)
 {
-	const char *pfx = "HE";
+	uint8_t gen = 0xFFU;
 	uint8_t src = 1U;
+	uint16_t w;
 
 	if (!r || r->bw_mhz == 0U)
 		return;
 	if (mtype == 0x0109U || r->bw_mhz >= 320U) {
-		pfx = "EHT";
+		gen = ZMESH_GEN_EHT;
 		src = 2U;
 		r->eht_capable = true;
 	} else if (mtype == 0x0108U || mtype == 0x0118U) {
-		pfx = "HE";
+		gen = ZMESH_GEN_HE;
 		src = 2U;
 	} else if (mtype == 0x0105U) {
-		pfx = "VHT";
+		gen = ZMESH_GEN_VHT;
 		src = 2U;
 	} else if (mtype == 0x0103U || mtype == 0x0104U) {
-		pfx = "HT";
+		gen = ZMESH_GEN_HT;
 		src = 2U;
-	} else if (r->htmode_src >= 2U && r->htmode[0]) {
-		/* Keep authoritative protocol prefix when updating bandwidth from 0x8F */
-		if (strncmp(r->htmode, "EHT", 3U) == 0)
-			pfx = "EHT";
-		else if (strncmp(r->htmode, "VHT", 3U) == 0)
-			pfx = "VHT";
-		else if (strncmp(r->htmode, "HT", 2U) == 0)
-			pfx = "HT";
-		src = r->htmode_src;
+	} else {
+		(void)zmesh_htmode_parse(r->htmode, &gen, &w);
+		if (r->htmode_src >= 2U)
+			src = r->htmode_src;
 	}
 	r->htmode_src = src;
-	(void)snprintf(r->htmode, sizeof(r->htmode), "%s%u", pfx, (unsigned)r->bw_mhz);
+	zmesh_htmode_format(r->htmode, gen, r->bw_mhz);
+}
+
+bool zmesh_1905_apply_ap_metrics(const uint8_t *val, size_t len,
+				 struct zmesh_node_ir *node)
+{
+	uint8_t i;
+
+	if (!val || !node || len < 9U || zmesh_mac_is_zero(val))
+		return false;
+	for (i = 0U; i < node->radio_count && i < ZMESH_MAX_RADIOS; ++i) {
+		struct zmesh_radio_ir *r = &node->radios[i];
+
+		if (memcmp(r->bssid, val, 6U) != 0 && memcmp(r->ruid, val, 6U) != 0)
+			continue;
+		r->chan_util_pct = (uint8_t)(((uint16_t)val[6] * 100U + 127U) / 255U);
+		r->sta_count = get_be16(val + 7U);
+		r->valid |= ZMESH_RV_UTIL | ZMESH_RV_STA;
+		return true;
+	}
+	return false;
 }
 
 /* Stock ZTE agents put a name of the band in place of the radio's RUID */
@@ -1320,15 +1178,42 @@ static bool zte_ruid_band(const uint8_t ruid[6], uint8_t *band)
 	return false;
 }
 
-/* Band priority: 0=unset, 1=0x85 single-band cap, 2=0x03 mtype, 3=oper channel, 4=0x8F/MAP RUID */
-static void radio_set_band(struct zmesh_radio_ir *r, uint8_t band, uint8_t src)
+static bool mac_like(const uint8_t a[6], const uint8_t b[6])
 {
-	if (!r || band > 2U)
-		return;
-	if (src >= r->band_src) {
-		r->band = band;
-		r->band_src = src;
+	return (a[0] & 0xF0U) == (b[0] & 0xF0U) && memcmp(a + 1U, b + 1U, 5U) == 0;
+}
+
+/*
+ * The radio of a Wi-Fi interface in Device Information: its RUID or BSSID,
+ * else the only radio of that band whose MAC differs in the low bits of the
+ * first octet (locally administered or multi-VAP).
+ */
+static struct zmesh_radio_ir *match_media_radio(struct zmesh_node_ir *node,
+						const uint8_t *imac, const uint8_t *net,
+						uint8_t band, bool band_known)
+{
+	struct zmesh_radio_ir *fit = NULL;
+	uint8_t i;
+
+	for (i = 0U; i < node->radio_count && i < ZMESH_MAX_RADIOS; ++i) {
+		struct zmesh_radio_ir *r = &node->radios[i];
+
+		if (memcmp(r->ruid, imac, 6U) == 0 || memcmp(r->bssid, imac, 6U) == 0 ||
+		    (net && (memcmp(r->ruid, net, 6U) == 0 || memcmp(r->bssid, net, 6U) == 0)))
+			return r;
 	}
+	for (i = 0U; i < node->radio_count && i < ZMESH_MAX_RADIOS; ++i) {
+		struct zmesh_radio_ir *r = &node->radios[i];
+
+		/* A radio without a channel yet has no known band either */
+		if ((!mac_like(r->ruid, imac) && !(net && mac_like(r->ruid, net))) ||
+		    (band_known && r->channel != 0U && r->band != band))
+			continue;
+		if (fit)
+			return NULL;
+		fit = r;
+	}
+	return fit;
 }
 
 void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
@@ -1337,10 +1222,12 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 	uint16_t ti;
 	uint8_t ri;
 	bool has_oper_bss = false;
-	uint16_t radio_mtype[ZMESH_MAX_RADIOS] = { 0U };
+	const uint8_t *rs;
+	size_t rs_len = 0U;
 
 	if (!tlvs || !node)
 		return;
+	rs = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_RADIO_STATE, NULL, &rs_len);
 
 	/* Pre-pass: register canonical physical RUIDs from 0x83 AP Operational BSS first */
 	for (ti = 0U; ti < tlvs->count; ++ti) {
@@ -1360,7 +1247,7 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 					uint8_t ruid_band = 0U;
 					r->present = true;
 					if (zte_ruid_band(ruid, &ruid_band))
-						radio_set_band(r, ruid_band, 4U);
+						r->band = ruid_band;
 				}
 				for (bi = 0U; bi < nbss && pos + 7U <= t->len; ++bi) {
 					const uint8_t *bssid = t->val + pos;
@@ -1390,6 +1277,9 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 		}
 	}
 
+	uint16_t radio_mtype[ZMESH_MAX_RADIOS];
+
+	memset(radio_mtype, 0, sizeof(radio_mtype));
 	for (ti = 0U; ti < tlvs->count; ++ti) {
 		const struct zmesh_tlv_span *t = &tlvs->items[ti];
 
@@ -1422,60 +1312,59 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 				pos += 9U;
 				if (pos + mlen > t->len)
 					break;
-				if ((mtype >= 0x0100U && mtype <= 0x010FU) || mtype == 0x0118U) {
-					uint8_t det_band = 0U;
-					uint8_t det_src = 0U;
+				if (!rs && ((mtype >= 0x0100U && mtype <= 0x010FU) || mtype == 0x0118U)) {
+					uint8_t det_band = 1U;
+					bool band_known = true;
 					uint8_t det_ch = 0U;
 					uint16_t det_bw = 0U;
 					struct zmesh_radio_ir *r = NULL;
 					uint8_t ri;
 
-					if (mtype <= 0x0101U || mtype == 0x0103U) {
+					if (mtype <= 0x0101U || mtype == 0x0103U)
 						det_band = 0U;
-						det_src = 2U;
-					} else if (mtype == 0x0102U || mtype == 0x0104U ||
-						   mtype == 0x0105U) {
+					else if (mtype == 0x0102U || mtype == 0x0104U ||
+						 mtype == 0x0105U)
 						det_band = 1U;
-						det_src = 2U;
-					}
+					else /* 802.11ax and newer run on any band */
+						band_known = false;
 					if (mlen >= 10U) {
 						uint8_t bw_code = t->val[pos + 7U];
-						det_ch = t->val[pos + 8U];
-						if (bw_code == 0U) det_bw = 20U;
-						else if (bw_code == 1U) det_bw = 40U;
-						else if (bw_code == 2U) det_bw = 80U;
-						else if (bw_code == 3U || bw_code == 4U) det_bw = 160U;
-						else if (bw_code >= 5U) det_bw = 320U;
-						if (det_ch > 0U) {
-							det_band = (det_ch <= 14U) ? 0U : 1U;
-							det_src = 3U;
+						uint8_t raw_ch = t->val[pos + 8U];
+						if (raw_ch > 0U) {
+							uint8_t ch_band = (det_band == 2U) ? 2U :
+									  ((raw_ch <= 14U) ? 0U : 1U);
+							if (det_band != 2U) {
+								det_band = ch_band;
+								band_known = true;
+							}
+							if (zmesh_is_valid_primary_channel(ch_band, raw_ch))
+								det_ch = raw_ch;
+						}
+						/*
+						 * Stock ZTE agents leave bytes 6..9 all-zero when
+						 * media-specific info is unpopulated; do not turn
+						 * bw_code=0 with no valid primary channel into 20MHz.
+						 */
+						if (bw_code == 0U) {
+							if (det_ch > 0U)
+								det_bw = 20U;
+						} else if (bw_code == 1U) {
+							det_bw = 40U;
+						} else if (bw_code == 2U) {
+							det_bw = 80U;
+						} else if (bw_code == 3U || bw_code == 4U) {
+							det_bw = 160U;
+						} else if (bw_code >= 5U) {
+							det_bw = 320U;
 						}
 					}
-					/* Match canonical RUID (exact or LAA/multi-VAP base MAC) */
-					for (ri = 0U; ri < node->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
-						const uint8_t *ru = node->radios[ri].ruid;
-						const uint8_t *bs = node->radios[ri].bssid;
-						if (memcmp(ru, imac, 6U) == 0 ||
-						    memcmp(bs, imac, 6U) == 0 ||
-						    ((ru[0] & 0xF0U) == (imac[0] & 0xF0U) &&
-						     memcmp(ru + 1U, imac + 1U, 5U) == 0) ||
-						    (mlen >= 6U &&
-						     (memcmp(ru, t->val + pos, 6U) == 0 ||
-						      memcmp(bs, t->val + pos, 6U) == 0 ||
-						      ((ru[0] & 0xF0U) == (t->val[pos] & 0xF0U) &&
-						       memcmp(ru + 1U, t->val + pos + 1U, 5U) == 0)))) {
-							r = &node->radios[ri];
-							break;
-						}
-					}
+					r = match_media_radio(node, imac, mlen >= 6U ? t->val + pos : NULL,
+							      det_band, band_known);
 					if (!r && !has_oper_bss) {
-						if (det_src > 0U) {
-							for (ri = 0U; ri < node->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
-								if (node->radios[ri].band_src > 0U &&
-								    node->radios[ri].band == det_band) {
-									r = &node->radios[ri];
-									break;
-								}
+						for (ri = 0U; ri < node->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
+							if (node->radios[ri].band == det_band) {
+								r = &node->radios[ri];
+								break;
 							}
 						}
 						if (!r)
@@ -1491,9 +1380,9 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 						if (mtype == 0x0109U)
 							r->eht_capable = true;
 						if (zte_ruid_band(r->ruid, &ruid_band))
-							radio_set_band(r, ruid_band, 4U);
-						else if (det_src > 0U)
-							radio_set_band(r, det_band, det_src);
+							r->band = ruid_band;
+						else if (band_known || r->band == 0U)
+							r->band = det_band;
 						if (mlen >= 10U) {
 							if (zmesh_mac_is_zero(r->bssid) &&
 							    (t->val[pos + 6U] & 0xF0U) == 0U &&
@@ -1506,11 +1395,8 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 							if (det_ch > 0U && r->channel == 0U)
 								r->channel = det_ch;
 						}
-						if (r->bw_mhz > 0U) {
-							uint16_t mt = (ridx < ZMESH_MAX_RADIOS && radio_mtype[ridx] != 0U)
-								      ? radio_mtype[ridx] : mtype;
-							fill_radio_htmode(r, mt);
-						}
+						if (r->bw_mhz > 0U && ridx < ZMESH_MAX_RADIOS)
+							fill_radio_htmode(r, radio_mtype[ridx]);
 					}
 				}
 				pos += mlen;
@@ -1530,7 +1416,7 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 					uint8_t ruid_band = 0U;
 					r->present = true;
 					if (zte_ruid_band(ruid, &ruid_band))
-						radio_set_band(r, ruid_band, 4U);
+						r->band = ruid_band;
 				}
 				for (bi = 0U; bi < nbss && pos + 7U <= t->len; ++bi) {
 					const uint8_t *bssid = t->val + pos;
@@ -1557,6 +1443,9 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 					pos += slen;
 				}
 			}
+		} else if (rs && (t->type == ZMESH_TLV_AP_RADIO_BASIC_CAPS || t->type == 0x8FU ||
+				  t->type == ZMESH_TLV_AP_METRICS)) {
+			continue; /* zmesh_ext_parse_radio_state() below has better values */
 		} else if (t->type == ZMESH_TLV_AP_RADIO_BASIC_CAPS && t->len >= 8U) {
 			struct zmesh_radio_ir *r = find_or_add_radio(node, t->val);
 			if (r) {
@@ -1564,19 +1453,12 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 				size_t pos = 8U;
 				uint8_t oi;
 				bool has_2g = false, has_5g = false, has_6g = false;
-				uint16_t max_bw = 0U;
 
-				uint8_t ruid_band = 0U;
-				int nbands;
-
+				/* What the radio can do: no live width, mode or power */
 				r->present = true;
-				if (zte_ruid_band(r->ruid, &ruid_band))
-					radio_set_band(r, ruid_band, 4U);
 				for (oi = 0U; oi < noc && pos + 3U <= t->len; ++oi) {
 					uint8_t oc = t->val[pos];
-					int8_t txp = (int8_t)t->val[pos + 1U];
 					uint8_t nno = t->val[pos + 2U];
-					uint16_t oc_bw = opclass_to_bw_mhz(oc);
 					pos += 3U;
 					if (pos + nno > t->len)
 						break;
@@ -1586,35 +1468,14 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 						has_5g = true;
 					else if (oc >= 81U && oc <= 84U)
 						has_2g = true;
-					if (oc_bw > max_bw)
-						max_bw = oc_bw;
-					if (txp > 0 && txp <= 36 && txp > r->txpower)
-						r->txpower = txp;
 					pos += nno;
 				}
-				/* Single-band opclass lists pin the band; ambiguous
-				 * lists (e.g. stock Realtek TYFCA1 advertising both
-				 * 2.4G and 5G opclasses) keep the band learned from
-				 * WSC M1 RF Bands or the live channel. A band locked
-				 * from WSC M1 or a live channel is never re-derived. */
-				if (!r->band_locked) {
-					nbands = (has_2g ? 1 : 0) + (has_5g ? 1 : 0) + (has_6g ? 1 : 0);
-					if (nbands == 1) {
-						if (has_6g)
-							radio_set_band(r, 2U, 1U);
-						else if (has_5g)
-							radio_set_band(r, 1U, 1U);
-						else if (has_2g)
-							radio_set_band(r, 0U, 1U);
-					}
-				}
-				if (r->bw_mhz == 0U && max_bw > 0U)
-					r->bw_mhz = max_bw;
-				if (!r->htmode[0] && r->bw_mhz > 0U) {
-					size_t ridx = (size_t)(r - node->radios);
-					uint16_t mt = (ridx < ZMESH_MAX_RADIOS) ? radio_mtype[ridx] : 0U;
-					fill_radio_htmode(r, mt);
-				}
+				if (has_6g)
+					r->band = 2U;
+				else if (has_5g)
+					r->band = 1U;
+				else if (has_2g)
+					r->band = 0U;
 			}
 		} else if (t->type == 0x8FU && t->len >= 8U) {
 			/* Operating Channel Report TLV (Multi-AP 17.2.17) */
@@ -1624,104 +1485,65 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 				size_t pos = 7U;
 				uint8_t oi;
 				uint16_t best_bw = 0U;
-				uint8_t primary_ch = 0U;
-				uint8_t fallback_ch = 0U;
 				uint8_t oc128_ch = 0U;
-				bool band_locked = false;
+				uint8_t primary_ch = 0U;
 
 				r->present = true;
 				for (oi = 0U; oi < noc && pos + 2U <= t->len; ++oi) {
 					uint8_t oc = t->val[pos];
 					uint8_t ch = t->val[pos + 1U];
 					uint16_t bw = opclass_to_bw_mhz(oc);
-					uint8_t oc_band = 0xFFU;
+					pos += 2U;
 					if (oc == 128U && ch > 0U)
 						oc128_ch = ch;
 					/* Agents like ZTE emit op=130 (80+80) alongside op=128 (80)
 					 * with the same single center channel when operating at 80 MHz. */
 					if (oc == 130U && oc128_ch > 0U && ch == oc128_ch)
 						bw = 80U;
-					pos += 2U;
 					if (oc >= 131U && oc <= 137U)
-						oc_band = 2U;
+						r->band = 2U;
 					else if (oc >= 115U && oc <= 130U)
-						oc_band = 1U;
+						r->band = 1U;
 					else if (oc >= 81U && oc <= 84U)
-						oc_band = 0U;
-					if (ch > 0U) {
-						if (fallback_ch == 0U)
-							fallback_ch = ch;
-						if (bw == 20U && primary_ch == 0U)
-							primary_ch = ch;
-						/* Live channel is authoritative for
-						 * 2.4G/5G (stock agents misadvertise
-						 * band, e.g. Realtek TYFCA1); lock
-						 * it so later opclass lists cannot
-						 * flip it back. A 6G opclass is not
-						 * demoted by the channel number. */
-						if (!r->band_locked)
-							radio_set_band(r, (oc_band == 2U) ? 2U :
-							      ((ch <= 14U) ? 0U : 1U), 4U);
-						r->band_locked = 1U;
-						band_locked = true;
-						if (r->channel == 0U)
-							r->channel = ch;
-					} else if (!band_locked && !r->band_locked && oc_band <= 2U) {
-						radio_set_band(r, oc_band, 4U);
-						band_locked = true;
-					}
+						r->band = 0U;
+					if (bw == 20U && primary_ch == 0U &&
+					    zmesh_is_valid_primary_channel(r->band, ch))
+						primary_ch = ch;
+					if (r->channel == 0U &&
+					    zmesh_is_valid_primary_channel(r->band, ch))
+						r->channel = ch;
 					if (bw > best_bw)
 						best_bw = bw;
 				}
-				/* Prefer the 20 MHz primary channel when an agent lists the
-				 * 80/160 MHz center channel first (e.g. ZTE reports op=128/ch=155
-				 * before op=124/ch=149). */
 				if (primary_ch > 0U)
 					r->channel = primary_ch;
-				else if (fallback_ch > 0U && r->channel == 0U)
-					r->channel = fallback_ch;
+				if (r->channel != 0U)
+					r->valid |= ZMESH_RV_CHANNEL;
 				if (best_bw > 0U) {
 					size_t ridx = (size_t)(r - node->radios);
-					uint16_t mt = (ridx < ZMESH_MAX_RADIOS) ? radio_mtype[ridx] : 0U;
 					r->bw_mhz = best_bw;
-					fill_radio_htmode(r, mt);
+					r->valid |= ZMESH_RV_BW;
+					fill_radio_htmode(r, ridx < ZMESH_MAX_RADIOS ? radio_mtype[ridx] : 0U);
 				}
 				if (pos < t->len) {
 					int8_t txp = (int8_t)t->val[pos];
-					if (txp > 0 && txp <= 36)
+					if (txp > 0 && txp <= 36) {
 						r->txpower = txp;
+						r->valid |= ZMESH_RV_TXPOWER;
+					}
 				}
 			}
 		} else if (t->type == ZMESH_TLV_AP_METRICS && t->len >= 9U) {
 			/* AP Metrics TLV (Multi-AP 17.2.22): 6B BSSID, 1B util, 2B sta_cnt */
-			struct zmesh_radio_ir *r = find_or_add_radio(node, t->val);
-			if (r) {
-				r->chan_util_pct =
-					(uint8_t)(((uint16_t)t->val[6] * 100U + 127U) / 255U);
-				r->sta_count = get_be16(t->val + 7U);
-			}
+			(void)zmesh_1905_apply_ap_metrics(t->val, t->len, node);
 		}
 	}
+	if (rs)
+		(void)zmesh_ext_parse_radio_state(rs, rs_len, node);
 
-	/* Reconcile band with operating channel; do not fabricate bw_mhz when unreported */
 	for (ri = 0U; ri < node->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
-		struct zmesh_radio_ir *r = &node->radios[ri];
-		if (!r->present)
-			continue;
-		/* Live channel is authoritative for 2.4G/5G (stock agents, e.g.
-		 * Realtek TYFCA1, misadvertise band); lock the derived band so
-		 * opclass-based inference cannot flip it back. */
-		if (r->channel > 14U && r->band == 0U) {
-			radio_set_band(r, 1U, 3U);
-			r->band_locked = 1U;
-		} else if (r->channel >= 1U && r->channel <= 14U) {
-			if (r->band == 1U || (r->band == 2U && r->band_src < 4U) || r->band_src == 0U) {
-				radio_set_band(r, 0U, 3U);
-				r->band_locked = 1U;
-			}
-		}
-		if (!r->htmode[0] && r->bw_mhz > 0U)
-			fill_radio_htmode(r, radio_mtype[ri]);
+		if (node->radios[ri].band == 0U && node->radios[ri].channel > 14U)
+			node->radios[ri].band = 1U;
 	}
 }
 
@@ -1825,8 +1647,7 @@ zmesh_err_t zmesh_1905_build_autocfg_search(uint8_t *buf, size_t cap, size_t *ou
 }
 
 zmesh_err_t zmesh_1905_build_autocfg_resp(uint8_t *buf, size_t cap, size_t *out_len,
-					  uint16_t mid, const uint8_t al_mac[6],
-					  uint8_t band,
+					  uint16_t mid, uint8_t band,
 					  const struct zmesh_ext_caps_msg *opt_ext)
 {
 	struct zmesh_cmdu_writer w;
@@ -1834,12 +1655,8 @@ zmesh_err_t zmesh_1905_build_autocfg_resp(uint8_t *buf, size_t cap, size_t *out_
 	uint8_t svc[2] = { 1U, ZMESH_MAP_SVC_CONTROLLER };
 	uint8_t prof = ZMESH_MAP_PROFILE_R2;
 
-	if (!al_mac)
-		return ZMESH_ERR_INVAL;
 	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_AP_AUTOCFG_RESP, mid,
 			ZMESH_1905_FLAG_LAST_FRAG);
-	/* H3C/MTK orphan unlock requires TLV 0x01 (AL MAC) in 0x0008. */
-	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AL_MAC, al_mac, 6U);
 	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_SUPPORTED_ROLE, &role, 1U);
 	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_SUPPORTED_FREQ_BAND, &band, 1U);
 	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_SUPPORTED_SERVICE, svc, 2U);
@@ -1847,6 +1664,130 @@ zmesh_err_t zmesh_1905_build_autocfg_resp(uint8_t *buf, size_t cap, size_t *out_
 	if (opt_ext)
 		(void)zmesh_ext_put_caps(&w, opt_ext, 0U);
 	return zmesh_cmdu_finish(&w, out_len);
+}
+
+/* A stock ZTE peer expects the first vendor-specific TLV to be 00:19:C6.
+ * Keep our own ZMesh-Ext (02:5A:4D) TLV behind it when inserting the ZTE
+ * DevIdenExt block, instead of appending after it. */
+static size_t find_zmesh_ext_vendor_tlv(const uint8_t *buf, size_t start, size_t end)
+{
+	static const uint8_t zmesh_ext_oui[3] = {
+		ZMESH_EXT_OUI_0, ZMESH_EXT_OUI_1, ZMESH_EXT_OUI_2
+	};
+	size_t pos = start;
+
+	while (pos + 3U <= end) {
+		uint8_t tt = buf[pos];
+		uint16_t tl = get_be16(buf + pos + 1U);
+
+		if (tt == ZMESH_TLV_EOM)
+			break;
+		if ((size_t)tl > end - pos - 3U)
+			break;
+		if (tt == ZMESH_TLV_VENDOR_SPECIFIC && tl >= 3U &&
+		    memcmp(buf + pos + 3U, zmesh_ext_oui, 3U) == 0)
+			return pos;
+		pos += 3U + (size_t)tl;
+	}
+	return end;
+}
+
+zmesh_err_t zmesh_1905_append_zte_dev_iden_ext(uint8_t *cmdu_buf, size_t cap,
+					       size_t *len_inout,
+					       const uint8_t al_mac[6],
+					       const char *model,
+					       const char *market_sign)
+{
+	static const uint8_t zte_oui[3] = { 0x00U, 0x19U, 0xC6U };
+	uint8_t vbuf[256];
+	size_t voff = 0U, sub40_hdr, sub40_start, base_len, insert_at;
+	const char *mdl = (model && model[0]) ? model : "ZXSLC SR1010";
+	const char *msign = (market_sign && market_sign[0]) ? market_sign : "8000";
+	size_t mlen = strlen(mdl);
+	size_t slen = strlen(msign);
+
+	if (!cmdu_buf || !len_inout || !al_mac ||
+	    *len_inout < ZMESH_1905_HDR_LEN + 3U || *len_inout > cap)
+		return ZMESH_ERR_INVAL;
+
+	base_len = *len_inout - 3U;
+	if (cmdu_buf[base_len] != ZMESH_TLV_EOM ||
+	    cmdu_buf[base_len + 1U] != 0x00U ||
+	    cmdu_buf[base_len + 2U] != 0x00U)
+		return ZMESH_ERR_PARSE;
+
+	if (mlen > 48U)
+		mlen = 48U;
+	if (slen > 15U)
+		slen = 15U;
+
+	/* 6B ZTE Vendor Header (OUI 00:19:C6, ver=0x02, band=0x00, type=0x09) */
+	memcpy(vbuf, zte_oui, 3U);
+	vbuf[3] = 0x02U;
+	vbuf[4] = 0x00U;
+	vbuf[5] = 0x09U;
+	voff = 6U;
+
+	/* Sub-TLV 0x40 (VendorDevIdenExt): match the stock ZTE layout seen
+	 * from a BE3600 Pro 0x0007: serial[128], empty string, model, "ZTE",
+	 * market_sign, empty string, BE32 0x00000080, then 9 reserved zero
+	 * bytes.  Stock model names are 12 bytes, giving a 165-byte payload;
+	 * pad shorter model names with zeros so the outer value is 180 bytes. */
+	sub40_hdr = voff;
+	vbuf[voff++] = 0x40U;
+	voff += 2U;
+	sub40_start = voff;
+
+	memset(vbuf + voff, 0, 128U);
+	(void)snprintf((char *)(vbuf + voff), 64U, "ZWRT%02X%02X%02X%02X%02X%02X",
+		       al_mac[0], al_mac[1], al_mac[2],
+		       al_mac[3], al_mac[4], al_mac[5]);
+	voff += 128U;
+
+	vbuf[voff++] = 0x00U; /* str[0]: "" */
+	vbuf[voff++] = (uint8_t)mlen;
+	memcpy(vbuf + voff, mdl, mlen);
+	voff += mlen;
+	vbuf[voff++] = 3U; /* str[2]: "ZTE" */
+	memcpy(vbuf + voff, "ZTE", 3U);
+	voff += 3U;
+	vbuf[voff++] = (uint8_t)slen;
+	memcpy(vbuf + voff, msign, slen);
+	voff += slen;
+	vbuf[voff++] = 0x00U; /* str[4]: "" */
+	vbuf[voff++] = 0x00U; /* BE32 0x00000080 */
+	vbuf[voff++] = 0x00U;
+	vbuf[voff++] = 0x00U;
+	vbuf[voff++] = 0x80U;
+	memset(vbuf + voff, 0, 9U); /* stock reserved tail */
+	voff += 9U;
+	while (voff - sub40_start < 165U)
+		vbuf[voff++] = 0x00U;
+
+	put_be16(vbuf + sub40_hdr + 1U, (uint16_t)(voff - sub40_start));
+
+	/* Sub-TLV 0x41 (DeviceVersion): stock BE3600 reports 03 02 01. */
+	vbuf[voff++] = 0x41U;
+	put_be16(vbuf + voff, 3U);
+	voff += 2U;
+	vbuf[voff++] = 0x03U;
+	vbuf[voff++] = 0x02U;
+	vbuf[voff++] = 0x01U;
+
+	if (base_len + 3U + voff + 3U > cap)
+		return ZMESH_ERR_NOSPC;
+
+	/* A stock ZTE peer expects the first vendor-specific TLV to be
+	 * 00:19:C6.  Insert ahead of any ZMesh-Ext (02:5A:4D) TLV instead of
+	 * appending after it, while keeping the trailing EOM intact. */
+	insert_at = find_zmesh_ext_vendor_tlv(cmdu_buf, ZMESH_1905_HDR_LEN, base_len);
+	memmove(cmdu_buf + insert_at + 3U + voff, cmdu_buf + insert_at,
+		*len_inout - insert_at);
+	cmdu_buf[insert_at] = ZMESH_TLV_VENDOR_SPECIFIC;
+	put_be16(cmdu_buf + insert_at + 1U, (uint16_t)voff);
+	memcpy(cmdu_buf + insert_at + 3U, vbuf, voff);
+	*len_inout += 3U + voff;
+	return ZMESH_OK;
 }
 
 zmesh_err_t zmesh_1905_build_autocfg_renew(uint8_t *buf, size_t cap, size_t *out_len,
@@ -1936,7 +1877,10 @@ zmesh_err_t zmesh_1905_parse_btm_report(const struct zmesh_tlv_index *tlvs,
 
 	if (!tlvs || !out)
 		return ZMESH_ERR_INVAL;
+	/* FG-AC-01: Accept both canonical WFA Multi-AP 0x9C and legacy ZMesh 0x9E */
 	sp = zmesh_tlv_find(tlvs, ZMESH_TLV_STEERING_BTM_RPT);
+	if (!sp)
+		sp = zmesh_tlv_find(tlvs, ZMESH_TLV_LEGACY_BTM_RPT);
 	if (!sp || sp->len < 13U)
 		return ZMESH_ERR_NOENT;
 	memset(out, 0, sizeof(*out));
@@ -1985,6 +1929,9 @@ zmesh_err_t zmesh_1905_parse_btm_report(const struct zmesh_tlv_index *tlvs,
 #define WSC_ATTR_UUID_E            0x1047U
 #define WSC_ATTR_UUID_R            0x1048U
 #define WSC_ATTR_VENDOR_EXT        0x1049U
+#define WSC_ZMESH_BACKHAUL         0x01U	/* vendor extension, OUI 02:5A:4D */
+#define WSC_ZMESH_RADIO_CFG        0x02U	/* vendor extension, OUI 02:5A:4D */
+#define WSC_ZMESH_ACL              0x03U	/* the same */
 #define WSC_ATTR_VERSION           0x104AU
 #define WSC_ATTR_PRIM_DEV_TYPE     0x1054U
 
@@ -2160,6 +2107,88 @@ zmesh_err_t zmesh_wsc_parse_m1_tlv(const uint8_t *wsc_val, size_t wsc_len,
 	return ZMESH_OK;
 }
 
+static bool wsc_put_backhaul(uint8_t *buf, size_t cap, size_t *off,
+			     const struct zmesh_wsc_backhaul *bh)
+{
+	uint8_t v[7U + 32U + 63U] = { ZMESH_EXT_OUI_0, ZMESH_EXT_OUI_1, ZMESH_EXT_OUI_2,
+				      WSC_ZMESH_BACKHAUL };
+	size_t id_l = strnlen(bh->mesh_id, 32U), key_l = strnlen(bh->key, 63U);
+	bool ok;
+
+	v[4] = bh->mode;
+	v[5] = bh->channel;
+	v[6] = (uint8_t)id_l;
+	memcpy(v + 7, bh->mesh_id, id_l);
+	memcpy(v + 7U + id_l, bh->key, key_l);
+	ok = wsc_put_attr(buf, cap, off, WSC_ATTR_VENDOR_EXT, v, (uint16_t)(7U + id_l + key_l));
+	zmesh_wipe_secret(v, sizeof(v));
+	return ok;
+}
+
+static bool wsc_put_radio_cfg(uint8_t *buf, size_t cap, size_t *off,
+			      const struct zmesh_wsc_radio_cfg *rc)
+{
+	uint8_t v[9U + ZMESH_MAX_RADIO_CFG * 11U] = { ZMESH_EXT_OUI_0, ZMESH_EXT_OUI_1,
+						      ZMESH_EXT_OUI_2, WSC_ZMESH_RADIO_CFG,
+						      1U };
+	uint8_t n = rc->count < ZMESH_MAX_RADIO_CFG ? rc->count : (uint8_t)ZMESH_MAX_RADIO_CFG;
+	size_t pos = 9U;
+	uint8_t i;
+
+	v[5] = rc->policy;
+	put_be16(v + 6, rc->mdid);
+	v[8] = n;
+	for (i = 0U; i < n; ++i) {
+		const struct zmesh_radio_cfg_ir *r = &rc->r[i];
+		uint8_t set = r->set, gen = 0U;
+		uint16_t width = 0U;
+
+		/* "auto": nothing to set */
+		if ((set & ZMESH_SET_HTMODE) != 0U && !zmesh_htmode_parse(r->htmode, &gen, &width))
+			set &= (uint8_t)~ZMESH_SET_HTMODE;
+		v[pos++] = 10U;
+		v[pos++] = r->band;
+		v[pos++] = r->subband;
+		v[pos++] = set;
+		v[pos++] = r->channel;
+		v[pos++] = gen;
+		put_be16(v + pos, width);
+		pos += 2U;
+		v[pos++] = (uint8_t)r->txpower_dbm;
+		v[pos++] = r->power_level;
+		v[pos++] = r->disabled ? 1U : 0U;
+	}
+	return wsc_put_attr(buf, cap, off, WSC_ATTR_VENDOR_EXT, v, (uint16_t)pos);
+}
+
+static bool wsc_put_acl(uint8_t *buf, size_t cap, size_t *off,
+			const struct zmesh_wsc_acl *acl)
+{
+	uint8_t v[7U + ZMESH_WSC_MAX_ACL * 6U] = { ZMESH_EXT_OUI_0, ZMESH_EXT_OUI_1,
+						   ZMESH_EXT_OUI_2, WSC_ZMESH_ACL, 1U };
+	uint8_t n = acl->count < ZMESH_WSC_MAX_ACL ? acl->count : (uint8_t)ZMESH_WSC_MAX_ACL;
+
+	v[5] = acl->policy;
+	v[6] = n;
+	memcpy(v + 7, acl->macs, (size_t)n * 6U);
+	return wsc_put_attr(buf, cap, off, WSC_ATTR_VENDOR_EXT, v, (uint16_t)(7U + n * 6U));
+}
+
+/*
+ * Most the M2 can carry before KeyWrapAuth: 32 character SSID, 64 character
+ * key (136 bytes with the fixed attributes), backhaul (106), radio settings
+ * (57), MAC list (203). WSC_PLAIN_MAX adds KeyWrapAuth, the rest of the
+ * scratch is IV and ciphertext.
+ */
+#define WSC_PLAIN_MAX 560U
+#define WSC_M2_MAX    1152U
+#define WSC_CFG_MAX   (WSC_PLAIN_MAX - 12U)
+_Static_assert(136U + 106U + (13U + ZMESH_MAX_RADIO_CFG * 11U) + (11U + ZMESH_WSC_MAX_ACL * 6U) <=
+	       WSC_CFG_MAX, "the settings of an M2 at their longest must fit");
+/* IV, and up to one block of padding */
+_Static_assert(sizeof(((struct zmesh_wsc_session *)0)->scratch) >= 2U * WSC_PLAIN_MAX + 32U,
+	       "scratch must hold a full plaintext and its ciphertext");
+
 /*
  * Build one WSC M2 attribute blob for @intent into m2[0..m2_cap) with
  * RF Bands @rf_bands. Every call draws a fresh Registrar DH key pair,
@@ -2187,11 +2216,15 @@ static zmesh_err_t wsc_build_m2_attrs(struct zmesh_wsc_session *sess,
 	size_t plain_off = 0U, enc_len = 0U, m2_off = 0U;
 	size_t slen, plen;
 	uint16_t auth_type, encr_type, auth_flags_m2;
-	uint16_t encr_flags = 0x0009U, config_methods = 0x0108U;
-	uint16_t assoc_state = 0x0000U, dev_pass_id = 0x0000U;
+	uint16_t encr_flags = 0x0009U;
+	uint16_t config_methods = 0x0108U;
+	uint16_t assoc_state = 0x0000U;
+	uint16_t dev_pass_id = 0x0000U;
 	const char *mfr = manufacturer;
-	const char *model_name = "ZWRT", *model_number = "1.0";
-	const char *serial_number = "ZWRT0001", *device_name = "ZWRT-Controller";
+	const char *model_name = "ZWRT";
+	const char *model_number = "1.0";
+	const char *serial_number = "ZWRT0001";
+	const char *device_name = "ZWRT-Controller";
 	const uint8_t *outer_ext = wfa_ver2_ext;
 	size_t outer_ext_len = sizeof(wfa_ver2_ext);
 	bool peer_has_sae;
@@ -2199,8 +2232,6 @@ static zmesh_err_t wsc_build_m2_attrs(struct zmesh_wsc_session *sess,
 
 	if (!sess || !sess->active || !ruid || !intent || !m2 || !m2_len)
 		return ZMESH_ERR_INVAL;
-	/* Generic override path filled by a vendor protocol module's prepare_m2
-	 * hook (e.g. XxEasyMesh). Core keeps only generic ZWRT defaults. */
 	if (sess->m2_ov.active) {
 		if (sess->m2_ov.manufacturer[0])
 			mfr = sess->m2_ov.manufacturer;
@@ -2240,9 +2271,9 @@ static zmesh_err_t wsc_build_m2_attrs(struct zmesh_wsc_session *sess,
 	zmesh_wsc_kdf_keys(sess->dh_shared, sess->nonce_e, sess->enrollee_mac,
 			   sess->nonce_r, sess->auth_key, sess->wrap_key);
 
-	/* Partition sess->scratch[768]: [0..255] flat ConfigData+KWA, [256..767] iv+ciphertext */
+	/* sess->scratch: flat ConfigData + KWA, then IV + ciphertext */
 	plain = sess->scratch;
-	enc   = sess->scratch + 256U;
+	enc   = sess->scratch + WSC_PLAIN_MAX;
 	memset(sess->scratch, 0, sizeof(sess->scratch));
 
 	{
@@ -2251,20 +2282,15 @@ static zmesh_err_t wsc_build_m2_attrs(struct zmesh_wsc_session *sess,
 		uint8_t eff_akm = intent->akm_mask;
 
 		if (intent->split_band) {
-			if (sess->peer_rf_bands == 0x04U &&
-			    (intent->ssid_5gh[0] || intent->passphrase_5gh[0] ||
-			     intent->akm_mask_5gh != 0U)) {
-				if (intent->ssid_5gh[0])
-					eff_ssid = intent->ssid_5gh;
+			if (sess->peer_rf_bands == 0x04U && intent->ssid_5gh[0]) {
+				eff_ssid = intent->ssid_5gh;
 				if (intent->passphrase_5gh[0])
 					eff_pass = intent->passphrase_5gh;
 				if (intent->akm_mask_5gh != 0U)
 					eff_akm = intent->akm_mask_5gh;
 			} else if ((sess->peer_rf_bands == 0x02U || sess->peer_rf_bands == 0x04U) &&
-				   (intent->ssid_5g[0] || intent->passphrase_5g[0] ||
-				    intent->akm_mask_5g != 0U)) {
-				if (intent->ssid_5g[0])
-					eff_ssid = intent->ssid_5g;
+				   intent->ssid_5g[0]) {
+				eff_ssid = intent->ssid_5g;
 				if (intent->passphrase_5g[0])
 					eff_pass = intent->passphrase_5g;
 				if (intent->akm_mask_5g != 0U)
@@ -2297,23 +2323,40 @@ static zmesh_err_t wsc_build_m2_attrs(struct zmesh_wsc_session *sess,
 			auth_flags_m2 = sess->m2_ov.auth_flags;
 
 		/* WFA Multi-AP §17.2.2 Table 31: flat ConfigData inside Encrypted Settings + KWA */
-		if (!wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_SSID, eff_ssid, (uint16_t)slen) ||
-		    !wsc_put_u16(plain, 240U, &plain_off, WSC_ATTR_AUTH_TYPE, auth_type) ||
-		    !wsc_put_u16(plain, 240U, &plain_off, WSC_ATTR_ENCR_TYPE, encr_type) ||
-		    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_NETWORK_KEY, eff_pass, (uint16_t)plen) ||
-		    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_MAC_ADDR, sess->enrollee_mac, 6U) ||
-		    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_VENDOR_EXT, wfa_map_ext, sizeof(wfa_map_ext)))
+		if (!wsc_put_attr(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_SSID, eff_ssid, (uint16_t)slen) ||
+		    !wsc_put_u16(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_AUTH_TYPE, auth_type) ||
+		    !wsc_put_u16(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_ENCR_TYPE, encr_type) ||
+		    !wsc_put_attr(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_NETWORK_KEY, eff_pass, (uint16_t)plen) ||
+		    !wsc_put_attr(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_MAC_ADDR, sess->enrollee_mac, 6U) ||
+		    !wsc_put_attr(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_VENDOR_EXT, wfa_map_ext, sizeof(wfa_map_ext)))
 			return ZMESH_ERR_NOSPC;
+	}
+	/* After wfa_map_ext: agents look at the first vendor extension only */
+	if (sess->bh.present) {
+		if (!wsc_put_backhaul(plain, WSC_CFG_MAX, &plain_off, &sess->bh))
+			return ZMESH_ERR_NOSPC;
+		zmesh_wipe_secret(&sess->bh, sizeof(sess->bh));
+	}
+	if (sess->rcfg.present) {
+		if (!wsc_put_radio_cfg(plain, WSC_CFG_MAX, &plain_off, &sess->rcfg))
+			return ZMESH_ERR_NOSPC;
+		sess->rcfg.present = false;
+	}
+	if (sess->acl.present) {
+		if (!wsc_put_acl(plain, WSC_CFG_MAX, &plain_off, &sess->acl))
+			return ZMESH_ERR_NOSPC;
+		sess->acl.present = false;
 	}
 
 	zmesh_mac256_oneshot(sess->auth_key, sizeof(sess->auth_key), plain, plain_off, kwa);
-	if (!wsc_put_attr(plain, 256U, &plain_off, WSC_ATTR_KEY_WRAP_AUTH, kwa, 8U))
+	if (!wsc_put_attr(plain, WSC_PLAIN_MAX, &plain_off, WSC_ATTR_KEY_WRAP_AUTH, kwa, 8U))
 		return ZMESH_ERR_NOSPC;
 	zmesh_wipe_secret(kwa, sizeof(kwa));
 
 	memcpy(enc, iv, 16U);
 	if (zmesh_cbc128_seal_padded(sess->wrap_key, iv, plain, plain_off,
-				     enc + 16U, 288U, &enc_len) != 0)
+				     enc + 16U, sizeof(sess->scratch) - WSC_PLAIN_MAX - 16U,
+				     &enc_len) != 0)
 		return ZMESH_ERR_IO;
 
 	memset(uuid_r, 0xA5U, sizeof(uuid_r));
@@ -2330,17 +2373,22 @@ static zmesh_err_t wsc_build_m2_attrs(struct zmesh_wsc_session *sess,
 	    !wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_CONN_TYPE_FLAGS, 0x01U) ||
 	    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_CONFIG_METHODS, config_methods) ||
 	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MANUFACTURER, mfr, (uint16_t)mlen) ||
-	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MODEL_NAME, model_name, (uint16_t)strlen(model_name)) ||
-	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MODEL_NUMBER, model_number, (uint16_t)strlen(model_number)) ||
-	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_SERIAL_NUMBER, serial_number, (uint16_t)strlen(serial_number)) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MODEL_NAME, model_name,
+			  (uint16_t)strnlen(model_name, 23U)) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MODEL_NUMBER, model_number,
+			  (uint16_t)strnlen(model_number, 23U)) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_SERIAL_NUMBER, serial_number,
+			  (uint16_t)strnlen(serial_number, 39U)) ||
 	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_PRIM_DEV_TYPE, prim_dev, sizeof(prim_dev)) ||
-	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_DEVICE_NAME, device_name, (uint16_t)strlen(device_name)) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_DEVICE_NAME, device_name,
+			  (uint16_t)strnlen(device_name, 31U)) ||
 	    !wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_RF_BANDS, rf_bands) ||
 	    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_ASSOC_STATE, assoc_state) ||
 	    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_CONFIG_ERROR, 0x0000U) ||
 	    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_DEV_PASS_ID, dev_pass_id) ||
 	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_OS_VERSION, os_ver, sizeof(os_ver)) ||
-	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_VENDOR_EXT, outer_ext, (uint16_t)outer_ext_len) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_VENDOR_EXT, outer_ext,
+			  (uint16_t)outer_ext_len) ||
 	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_ENCR_SETTINGS,
 			  enc, (uint16_t)(16U + enc_len)))
 		return ZMESH_ERR_NOSPC;
@@ -2364,39 +2412,13 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 				    const struct zmesh_ext_caps_msg *opt_ext,
 				    uint8_t *buf, size_t cap, size_t *out_len)
 {
-	struct zmesh_cmdu_writer w;
-	size_t m2_off = 0U;
 	uint8_t rf_bands;
-	zmesh_err_t rc;
 
-	if (!sess || !sess->active || !ruid || !intent || !buf)
+	if (!sess)
 		return ZMESH_ERR_INVAL;
 	rf_bands = (sess->peer_rf_bands != 0U) ? sess->peer_rf_bands : 0x03U;
-
-	/* Build M2 directly inside destination buffer after reserving CMDU + TLV header space */
-	if (cap < ZMESH_1905_HDR_LEN + 9U + 3U + 768U)
-		return ZMESH_ERR_NOSPC;
-
-	/* Reuse tail of output buffer temporarily to assemble WSC M2 (zero large stack array) */
-	{
-		uint8_t *m2 = buf + cap - 768U;
-
-		rc = wsc_build_m2_attrs(sess, ruid, intent, rf_bands, NULL, m2, 768U, &m2_off);
-		if (rc != ZMESH_OK)
-			return rc;
-
-		/* Assemble final 1905.1 CMDU at start of buf (ensure no overlap: header+ruid+m2 < cap-768) */
-		if (ZMESH_1905_HDR_LEN + 9U + 3U + m2_off + 64U > cap - 768U) {
-			/* Fallback: copy via memmove-safe path only when cap is tight */
-			return ZMESH_ERR_NOSPC;
-		}
-		zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_AP_AUTOCFG_WSC, mid, ZMESH_1905_FLAG_LAST_FRAG);
-		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_RADIO_ID, ruid, 6U);
-		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_WSC, m2, (uint16_t)m2_off);
-		if (opt_ext)
-			(void)zmesh_ext_put_caps(&w, opt_ext, 0U);
-		return zmesh_cmdu_finish(&w, out_len);
-	}
+	return zmesh_wsc_build_m2_multi_cmdu(sess, ruid, intent, &rf_bands, 1U, mid,
+					     opt_ext, buf, cap, out_len);
 }
 
 zmesh_err_t zmesh_wsc_build_m2_tlvs(struct zmesh_wsc_session *sess,
@@ -2424,8 +2446,8 @@ zmesh_err_t zmesh_wsc_build_m2_tlvs(struct zmesh_wsc_session *sess,
 		if (off + 3U + 3U >= cap)
 			return ZMESH_ERR_NOSPC;
 		room = cap - off - 3U - 3U;  /* keep room for the EOM TLV */
-		if (room > 768U)
-			room = 768U;
+		if (room > WSC_M2_MAX)
+			room = WSC_M2_MAX;
 		rc = wsc_build_m2_attrs(sess, ruid, &intents[i], rf_bands, manufacturer,
 					buf + off + 3U, room, &m2_len);
 		if (rc != ZMESH_OK)
@@ -2465,8 +2487,8 @@ zmesh_err_t zmesh_wsc_build_m2_multi_cmdu(struct zmesh_wsc_session *sess,
 		if (w.len + 3U + 3U >= w.cap)
 			return ZMESH_ERR_NOSPC;
 		room = w.cap - w.len - 3U - 3U;  /* keep room for the EOM TLV */
-		if (room > 768U)
-			room = 768U;
+		if (room > WSC_M2_MAX)
+			room = WSC_M2_MAX;
 		rc = wsc_build_m2_attrs(sess, ruid, &intents[i], rf_bands[i], NULL,
 					w.buf + w.len + 3U, room, &m2_len);
 		if (rc != ZMESH_OK)
@@ -2865,19 +2887,6 @@ zmesh_err_t zmesh_1905_build_topo_notif_assoc(uint8_t *buf, size_t cap, size_t *
 	return zmesh_cmdu_finish(&w, out_len);
 }
 
-zmesh_err_t zmesh_1905_build_topo_notification(uint8_t *buf, size_t cap, size_t *out_len,
-					       uint16_t mid, const uint8_t al_mac[6])
-{
-	struct zmesh_cmdu_writer w;
-
-	if (!buf || !al_mac)
-		return ZMESH_ERR_INVAL;
-	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_TOPO_NOTIFICATION, mid,
-			(uint8_t)(ZMESH_1905_FLAG_LAST_FRAG | ZMESH_1905_FLAG_RELAY));
-	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AL_MAC, al_mac, 6U);
-	return zmesh_cmdu_finish(&w, out_len);
-}
-
 zmesh_err_t zmesh_1905_parse_client_assoc_event(const struct zmesh_tlv_index *tlvs,
 						const uint8_t fallback_al[6],
 						struct zmesh_client_assoc_ev *out)
@@ -2987,7 +2996,9 @@ size_t zmesh_build_11k_nr_body(const uint8_t bssid[6], uint8_t band, uint8_t ch,
 	size_t len = with_pref ? 16U : 13U;
 	size_t i;
 
-	if (!bssid || ch == 0U)
+	if (hex_out && hex_cap > 0U)
+		hex_out[0] = '\0';
+	if (!bssid || !zmesh_is_valid_primary_channel(band, ch))
 		return 0U;
 
 	/*
@@ -3174,9 +3185,6 @@ zmesh_err_t zmesh_1905_build_ctrl_topo_resp_tlvs(uint8_t *tlv_buf, size_t tlv_ca
 						 size_t local_radio_count,
 						 const struct zmesh_client_ir *local_clients,
 						 size_t local_client_count,
-						 const struct zmesh_node_ir *known_nodes,
-						 size_t known_node_count,
-						 const uint8_t peer_al[6],
 						 const struct zmesh_ext_caps_msg *opt_ext)
 {
 	uint8_t tmp[160];
@@ -3226,68 +3234,6 @@ zmesh_err_t zmesh_1905_build_ctrl_topo_resp_tlvs(uint8_t *tlv_buf, size_t tlv_ca
 	}
 	if (!raw_tlv_put(tlv_buf, tlv_cap, &off, ZMESH_TLV_DEVICE_INFO, tmp, tpos))
 		return ZMESH_ERR_NOSPC;
-
-	/*
-	 * 1b. TLV 0x04 Device Bridging Capability + TLV 0x07 1905 Neighbor Device.
-	 * MTK Turnkey / H3C mapd needs both in the controller's 0x0003 to register
-	 * the Controller AL ID and compute Distance=1 instead of 255. One bridging
-	 * tuple contains the AL MAC plus our verified local BSSIDs; one 0x07 group
-	 * advertises every known peer AL MAC behind the local AL MAC.
-	 */
-	tpos = 0U;
-	tmp[tpos++] = 1U; /* 1 bridging tuple */
-	{
-		size_t nmacs_pos = tpos++;
-		uint8_t nmacs = 1U;
-		memcpy(tmp + tpos, al_mac, 6U); tpos += 6U;
-		for (i = 0U; local_radios && i < local_radio_count && i < ZMESH_MAX_RADIOS; ++i) {
-			const struct zmesh_radio_ir *r = &local_radios[i];
-			if (!r->present || r->disabled || !r->bssid_verified ||
-			    !zmesh_is_verified_unicast_bssid(r->bssid))
-				continue;
-			if (tpos + 6U > sizeof(tmp))
-				break;
-			memcpy(tmp + tpos, r->bssid, 6U); tpos += 6U;
-			nmacs++;
-		}
-		tmp[nmacs_pos] = nmacs;
-	}
-	if (!raw_tlv_put(tlv_buf, tlv_cap, &off, ZMESH_TLV_DEVICE_BRIDGING_CAP, tmp, tpos))
-		return ZMESH_ERR_NOSPC;
-
-	{
-		size_t p;
-		bool have_peer = false;
-
-		tpos = 0U;
-		memcpy(tmp + tpos, al_mac, 6U); tpos += 6U;
-		for (i = 0U; known_nodes && i < known_node_count && i < ZMESH_MAX_NODES; ++i) {
-			const struct zmesh_node_ir *kn = &known_nodes[i];
-			if (!kn->online || zmesh_mac_is_zero(kn->al_mac) ||
-			    memcmp(kn->al_mac, al_mac, 6U) == 0)
-				continue;
-			if (tpos + 7U > sizeof(tmp))
-				break;
-			memcpy(tmp + tpos, kn->al_mac, 6U); tpos += 6U;
-			tmp[tpos++] = 0x00U; /* Legacy Bridge Seen = 0 */
-		}
-		if (peer_al && !zmesh_mac_is_zero(peer_al) &&
-		    memcmp(peer_al, al_mac, 6U) != 0) {
-			for (p = 6U; p + 7U <= tpos; p += 7U) {
-				if (memcmp(tmp + p, peer_al, 6U) == 0) {
-					have_peer = true;
-					break;
-				}
-			}
-			if (!have_peer && tpos + 7U <= sizeof(tmp)) {
-				memcpy(tmp + tpos, peer_al, 6U); tpos += 6U;
-				tmp[tpos++] = 0x00U;
-			}
-		}
-		if (tpos > 6U &&
-		    !raw_tlv_put(tlv_buf, tlv_cap, &off, ZMESH_TLV_1905_NEIGHBOR, tmp, tpos))
-			return ZMESH_ERR_NOSPC;
-	}
 
 	/* 2. TLV 0x83 AP Operational BSS (teaches EasyMesh / ZTE OEM / TP-Link our local BSSIDs!) */
 	if (valid_rads > 0U) {
@@ -3395,102 +3341,6 @@ zmesh_err_t zmesh_1905_build_ctrl_topo_resp_tlvs(uint8_t *tlv_buf, size_t tlv_ca
 	return ZMESH_OK;
 }
 
-/* -------------------------------------------------------------------------
- * Generic EasyMesh Channel Selection (0x8006/0x8007). Vendor-specific
- * preference tables live in the vendor protocol module (XxEasyMesh).
- * ------------------------------------------------------------------------- */
-static uint8_t zmesh_opclass_for_channel(uint8_t ch, uint16_t bw)
-{
-	if (ch <= 13U) {
-		if (bw == 40U)
-			return (ch <= 7U) ? 83U : 84U;
-		return 81U;
-	}
-	if (ch == 14U)
-		return 82U;
-	if (bw >= 160U)
-		return 129U;
-	if (bw >= 80U)
-		return 128U;
-	if (bw == 40U) {
-		if (ch >= 149U)
-			return 126U;
-		if (ch >= 52U && ch <= 64U)
-			return 119U;
-		return 116U;
-	}
-	if (ch >= 149U)
-		return 125U;
-	if (ch >= 100U && ch <= 144U)
-		return 121U;
-	if (ch >= 52U && ch <= 64U)
-		return 118U;
-	return 115U;
-}
-
-zmesh_err_t zmesh_1905_build_channel_sel_req(uint8_t *buf, size_t cap, size_t *out_len,
-					     uint16_t mid,
-					     const uint8_t src_al[6],
-					     const uint8_t dst_al[6],
-					     const uint8_t radio_id[6],
-					     uint8_t band, uint8_t channel,
-					     uint16_t bw_mhz,
-					     int8_t txpower_dbm)
-{
-	struct zmesh_cmdu_writer w;
-	uint8_t pref[16];
-	uint8_t tp[7];
-	zmesh_err_t rc;
-
-	(void)band;
-	if (!buf || !src_al || !dst_al || !radio_id)
-		return ZMESH_ERR_INVAL;
-	if (channel == 0U && txpower_dbm == 0)
-		return ZMESH_ERR_INVAL;
-
-	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_CHANNEL_SEL_REQ, mid,
-			ZMESH_1905_FLAG_LAST_FRAG);
-	if (channel > 0U) {
-		memcpy(pref, radio_id, 6U);
-		pref[6] = 1U;
-		pref[7] = zmesh_opclass_for_channel(channel, bw_mhz);
-		pref[8] = 1U;
-		pref[9] = channel;
-		pref[10] = 0xF0U; /* preference 15, reason 0 */
-		rc = zmesh_cmdu_put_tlv(&w, ZMESH_TLV_CHANNEL_PREFERENCE, pref, 11U);
-		if (rc != ZMESH_OK)
-			return rc;
-	}
-	if (txpower_dbm != 0) {
-		memcpy(tp, radio_id, 6U);
-		tp[6] = (uint8_t)txpower_dbm;
-		rc = zmesh_cmdu_put_tlv(&w, ZMESH_TLV_TRANSMIT_POWER_LIMIT, tp, sizeof(tp));
-		if (rc != ZMESH_OK)
-			return rc;
-	}
-	return zmesh_cmdu_finish(&w, out_len);
-}
-
-int zmesh_1905_parse_channel_sel_resp(const struct zmesh_tlv_index *tlvs,
-				      uint8_t *radio_id_out, uint8_t *code_out)
-{
-	uint16_t i;
-
-	if (!tlvs)
-		return 0;
-	for (i = 0U; i < tlvs->count; ++i) {
-		const struct zmesh_tlv_span *t = &tlvs->items[i];
-		if (t->type != ZMESH_TLV_CHANNEL_SEL_RESP || t->len < 7U)
-			continue;
-		if (radio_id_out)
-			memcpy(radio_id_out, t->val, 6U);
-		if (code_out)
-			*code_out = t->val[6];
-		return 1;
-	}
-	return 0;
-}
-
 int8_t zmesh_sanitize_rssi_dbm(int raw_dbm, int offset_db)
 {
 	int off = offset_db;
@@ -3547,8 +3397,9 @@ bool zmesh_1905_parse_ext_sta_link_metrics(const uint8_t *val, size_t len,
 		memcpy(bssid_out, val + 7U, 6U);
 	dl_kbps = get_be32(val + 13U);
 	ul_kbps = get_be32(val + 17U);
-	dl_m = (dl_kbps > 20000U) ? ((dl_kbps + 500U) / 1000U) : dl_kbps;
-	ul_m = (ul_kbps > 20000U) ? ((ul_kbps + 500U) / 1000U) : ul_kbps;
+	/* Always kbit/s: a slow link must not show as thousands of Mbit/s */
+	dl_m = dl_kbps / 1000U + (dl_kbps % 1000U >= 500U);
+	ul_m = ul_kbps / 1000U + (ul_kbps % 1000U >= 500U);
 	if (dl_m > 65535U) dl_m = 65535U;
 	if (ul_m > 65535U) ul_m = 65535U;
 	if (dl_mbps_out)
@@ -3718,18 +3569,858 @@ zmesh_err_t zmesh_ext_parse_ft_config(const uint8_t *payload, size_t len,
 	return ZMESH_OK;
 }
 
+/* ---------------- v3.1 M0: ZMesh-Ext 0x0D..0x17 & EasyMesh 0xB5/0xB6 ---------------- */
+
+static bool ext_begin_tlv(struct zmesh_cmdu_writer *w, zmesh_ext_subtype_t sub,
+			  uint8_t flags, size_t *hdr_off_out)
+{
+	if (!w || w->overflow || !hdr_off_out ||
+	    w->len + 3U + ZMESH_EXT_HDR_LEN + 3U > w->cap) {
+		if (w)
+			w->overflow = true;
+		return false;
+	}
+	*hdr_off_out = w->len;
+	w->buf[w->len++] = ZMESH_TLV_VENDOR_SPECIFIC;
+	w->buf[w->len++] = 0U;
+	w->buf[w->len++] = 0U;
+	w->buf[w->len++] = ZMESH_EXT_OUI_0;
+	w->buf[w->len++] = ZMESH_EXT_OUI_1;
+	w->buf[w->len++] = ZMESH_EXT_OUI_2;
+	w->buf[w->len++] = ZMESH_EXT_MAGIC;
+	w->buf[w->len++] = ZMESH_EXT_VERSION;
+	w->buf[w->len++] = (uint8_t)sub;
+	w->buf[w->len++] = flags;
+	return true;
+}
+
+static zmesh_err_t ext_end_tlv(struct zmesh_cmdu_writer *w, size_t hdr_off)
+{
+	size_t vlen;
+
+	if (!w || w->overflow || w->len < hdr_off + 3U + ZMESH_EXT_HDR_LEN ||
+	    w->len + 3U > w->cap) {
+		if (w)
+			w->overflow = true;
+		return ZMESH_ERR_NOSPC;
+	}
+	vlen = w->len - (hdr_off + 3U);
+	if (vlen > 65500U) {
+		w->overflow = true;
+		return ZMESH_ERR_NOSPC;
+	}
+	put_be16(w->buf + hdr_off + 1U, (uint16_t)vlen);
+	return ZMESH_OK;
+}
+
+static bool ext_w_bytes(struct zmesh_cmdu_writer *w, const void *src, size_t n)
+{
+	if (!w || w->overflow || w->len + n + 3U > w->cap) {
+		if (w)
+			w->overflow = true;
+		return false;
+	}
+	if (n > 0U && src)
+		memcpy(w->buf + w->len, src, n);
+	w->len += n;
+	return true;
+}
+
+static bool ext_w_u8(struct zmesh_cmdu_writer *w, uint8_t v)
+{
+	return ext_w_bytes(w, &v, 1U);
+}
+
+static bool ext_w_be16(struct zmesh_cmdu_writer *w, uint16_t v)
+{
+	uint8_t b[2];
+	put_be16(b, v);
+	return ext_w_bytes(w, b, 2U);
+}
+
+static bool ext_w_be32(struct zmesh_cmdu_writer *w, uint32_t v)
+{
+	uint8_t b[4];
+	put_be32(b, v);
+	return ext_w_bytes(w, b, 4U);
+}
+
+static bool ext_w_lstr(struct zmesh_cmdu_writer *w, const char *s, size_t max_len)
+{
+	size_t n = s ? strnlen(s, max_len) : 0U;
+	return ext_w_u8(w, (uint8_t)n) && ext_w_bytes(w, s, n);
+}
+
+static bool ext_r_lstr(const uint8_t *p, size_t len, size_t *off, char *dst, size_t cap)
+{
+	uint8_t n;
+	size_t cpy;
+
+	if (!p || !off || *off >= len || !dst || cap == 0U)
+		return false;
+	n = p[(*off)++];
+	if (*off + n > len)
+		return false;
+	cpy = (n < cap - 1U) ? n : (cap - 1U);
+	if (cpy > 0U)
+		memcpy(dst, p + *off, cpy);
+	dst[cpy] = '\0';
+	*off += n;
+	return true;
+}
+
+zmesh_err_t zmesh_ext_put_radio_ctrl(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_ext_radio_ctrl_msg *msg,
+				     uint8_t flags)
+{
+	size_t hdr;
+
+	if (!w || !msg)
+		return ZMESH_ERR_INVAL;
+	if (!ext_begin_tlv(w, ZMESH_EXT_SUB_RADIO_CTRL, flags, &hdr))
+		return ZMESH_ERR_NOSPC;
+	if (!ext_w_be32(w, msg->tx_id) ||
+	    !ext_w_u8(w, msg->band) ||
+	    !ext_w_u8(w, msg->channel) ||
+	    !ext_w_u8(w, (uint8_t)msg->txpower_dbm) ||
+	    !ext_w_u8(w, msg->disabled ? 1U : 0U) ||
+	    !ext_w_lstr(w, msg->htmode, 15U))
+		return ZMESH_ERR_NOSPC;
+	return ext_end_tlv(w, hdr);
+}
+
+zmesh_err_t zmesh_ext_parse_radio_ctrl(const uint8_t *payload, size_t len,
+				       struct zmesh_ext_radio_ctrl_msg *out)
+{
+	size_t off = 8U;
+
+	if (!payload || !out || len < 9U)
+		return ZMESH_ERR_PARSE;
+	memset(out, 0, sizeof(*out));
+	out->tx_id       = get_be32(payload);
+	out->band        = payload[4];
+	out->channel     = payload[5];
+	out->txpower_dbm = (int8_t)payload[6];
+	out->disabled    = (payload[7] != 0U);
+	if (!ext_r_lstr(payload, len, &off, out->htmode, sizeof(out->htmode)))
+		return ZMESH_ERR_PARSE;
+	return ZMESH_OK;
+}
+
+zmesh_err_t zmesh_ext_put_bsta_cfg(struct zmesh_cmdu_writer *w,
+				   const struct zmesh_ext_bsta_cfg_msg *msg,
+				   uint8_t flags)
+{
+	size_t hdr;
+
+	if (!w || !msg)
+		return ZMESH_ERR_INVAL;
+	if (!ext_begin_tlv(w, ZMESH_EXT_SUB_BSTA_CFG, flags, &hdr))
+		return ZMESH_ERR_NOSPC;
+	if (!ext_w_be32(w, msg->tx_id) ||
+	    !ext_w_u8(w, msg->enable ? 1U : 0U) ||
+	    !ext_w_u8(w, msg->band) ||
+	    !ext_w_u8(w, msg->channel) ||
+	    !ext_w_u8(w, msg->akm_mask) ||
+	    !ext_w_bytes(w, msg->target_bssid, 6U) ||
+	    !ext_w_lstr(w, msg->ssid, 32U) ||
+	    !ext_w_lstr(w, msg->passphrase, 64U))
+		return ZMESH_ERR_NOSPC;
+	return ext_end_tlv(w, hdr);
+}
+
+zmesh_err_t zmesh_ext_parse_bsta_cfg(const uint8_t *payload, size_t len,
+				     struct zmesh_ext_bsta_cfg_msg *out)
+{
+	size_t off = 14U;
+
+	if (!payload || !out || len < 16U)
+		return ZMESH_ERR_PARSE;
+	memset(out, 0, sizeof(*out));
+	out->tx_id    = get_be32(payload);
+	out->enable   = (payload[4] != 0U);
+	out->band     = payload[5];
+	out->channel  = payload[6];
+	out->akm_mask = payload[7];
+	memcpy(out->target_bssid, payload + 8U, 6U);
+	if (!ext_r_lstr(payload, len, &off, out->ssid, sizeof(out->ssid)) ||
+	    !ext_r_lstr(payload, len, &off, out->passphrase, sizeof(out->passphrase)))
+		return ZMESH_ERR_PARSE;
+	return ZMESH_OK;
+}
+
+zmesh_err_t zmesh_ext_put_led_ctrl_v2(struct zmesh_cmdu_writer *w,
+				      const struct zmesh_ext_led_ctrl_msg *msg,
+				      uint8_t flags)
+{
+	uint8_t body[3];
+
+	if (!w || !msg)
+		return ZMESH_ERR_INVAL;
+	body[0] = msg->mode;
+	put_be16(body + 1U, msg->duration_sec);
+	return put_ext_tlv(w, ZMESH_EXT_SUB_LED_CTRL_V2, flags, body, 3U);
+}
+
+zmesh_err_t zmesh_ext_parse_led_ctrl_v2(const uint8_t *payload, size_t len,
+					struct zmesh_ext_led_ctrl_msg *out)
+{
+	if (!payload || !out || len < 3U)
+		return ZMESH_ERR_PARSE;
+	out->mode         = payload[0];
+	out->duration_sec = get_be16(payload + 1U);
+	return ZMESH_OK;
+}
+
+zmesh_err_t zmesh_ext_put_node_ctrl(struct zmesh_cmdu_writer *w,
+				    const struct zmesh_ext_node_ctrl_msg *msg,
+				    uint8_t flags)
+{
+	size_t hdr;
+
+	if (!w || !msg)
+		return ZMESH_ERR_INVAL;
+	if (!ext_begin_tlv(w, ZMESH_EXT_SUB_NODE_CTRL, flags, &hdr))
+		return ZMESH_ERR_NOSPC;
+	if (!ext_w_be32(w, msg->tx_id) ||
+	    !ext_w_u8(w, msg->cmd) ||
+	    !ext_w_be16(w, msg->deadman_sec) ||
+	    !ext_w_lstr(w, msg->arg1, 95U) ||
+	    !ext_w_lstr(w, msg->arg2, 64U))
+		return ZMESH_ERR_NOSPC;
+	return ext_end_tlv(w, hdr);
+}
+
+zmesh_err_t zmesh_ext_parse_node_ctrl(const uint8_t *payload, size_t len,
+				      struct zmesh_ext_node_ctrl_msg *out)
+{
+	size_t off = 7U;
+
+	if (!payload || !out || len < 9U)
+		return ZMESH_ERR_PARSE;
+	memset(out, 0, sizeof(*out));
+	out->tx_id       = get_be32(payload);
+	out->cmd         = payload[4];
+	out->deadman_sec = get_be16(payload + 5U);
+	if (!ext_r_lstr(payload, len, &off, out->arg1, sizeof(out->arg1)) ||
+	    !ext_r_lstr(payload, len, &off, out->arg2, sizeof(out->arg2)))
+		return ZMESH_ERR_PARSE;
+	return ZMESH_OK;
+}
+
+zmesh_err_t zmesh_ext_put_node_telem(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_ext_node_telem_msg *msg,
+				     uint8_t flags)
+{
+	size_t hdr;
+	uint8_t bflags = 0U;
+
+	if (!w || !msg)
+		return ZMESH_ERR_INVAL;
+	if (!ext_begin_tlv(w, ZMESH_EXT_SUB_NODE_TELEM, flags, &hdr))
+		return ZMESH_ERR_NOSPC;
+	if (msg->wan_bridged)
+		bflags |= 0x01U;
+	if (msg->bsta_connected)
+		bflags |= 0x02U;
+	if (!ext_w_be16(w, msg->cpu_load_permille) ||
+	    !ext_w_be32(w, msg->mem_total_kb) ||
+	    !ext_w_be32(w, msg->mem_avail_kb) ||
+	    !ext_w_be32(w, (uint32_t)msg->temp_mc) ||
+	    !ext_w_be32(w, msg->uptime_sec) ||
+	    !ext_w_u8(w, (uint8_t)msg->led_state) ||
+	    !ext_w_u8(w, bflags) ||
+	    !ext_w_u8(w, (uint8_t)msg->bsta_rssi_dbm) ||
+	    !ext_w_be16(w, msg->caps_mask) ||
+	    !ext_w_lstr(w, msg->fw_ver, 31U) ||
+	    !ext_w_lstr(w, msg->hw_ver, 23U) ||
+	    !ext_w_lstr(w, msg->mgmt_ipv4, 15U) ||
+	    !ext_w_lstr(w, msg->platform, 23U))
+		return ZMESH_ERR_NOSPC;
+	return ext_end_tlv(w, hdr);
+}
+
+zmesh_err_t zmesh_ext_parse_node_telem(const uint8_t *payload, size_t len,
+				       struct zmesh_ext_node_telem_msg *out)
+{
+	size_t off = 23U;
+
+	if (!payload || !out || len < 27U)
+		return ZMESH_ERR_PARSE;
+	memset(out, 0, sizeof(*out));
+	out->cpu_load_permille = get_be16(payload);
+	out->mem_total_kb      = get_be32(payload + 2U);
+	out->mem_avail_kb      = get_be32(payload + 6U);
+	out->temp_mc           = (int32_t)get_be32(payload + 10U);
+	out->uptime_sec        = get_be32(payload + 14U);
+	out->led_state         = (int8_t)payload[18];
+	out->wan_bridged       = (payload[19] & 0x01U) != 0U;
+	out->bsta_connected    = (payload[19] & 0x02U) != 0U;
+	out->bsta_rssi_dbm     = (int8_t)payload[20];
+	out->caps_mask         = get_be16(payload + 21U);
+	if (!ext_r_lstr(payload, len, &off, out->fw_ver, sizeof(out->fw_ver)) ||
+	    !ext_r_lstr(payload, len, &off, out->hw_ver, sizeof(out->hw_ver)) ||
+	    !ext_r_lstr(payload, len, &off, out->mgmt_ipv4, sizeof(out->mgmt_ipv4)) ||
+	    !ext_r_lstr(payload, len, &off, out->platform, sizeof(out->platform)))
+		return ZMESH_ERR_PARSE;
+	return ZMESH_OK;
+}
+
+zmesh_err_t zmesh_ext_put_ac_vap_plan(struct zmesh_cmdu_writer *w,
+				      const struct zmesh_ext_ac_vap_plan_msg *msg,
+				      uint8_t flags)
+{
+	size_t hdr;
+	uint8_t cnt, i;
+
+	if (!w || !msg)
+		return ZMESH_ERR_INVAL;
+	cnt = (msg->vap_count > ZMESH_WIRE_MAX_AC_VAPS) ?
+	      (uint8_t)ZMESH_WIRE_MAX_AC_VAPS : msg->vap_count;
+	if (!ext_begin_tlv(w, ZMESH_EXT_SUB_AC_VAP_PLAN, flags, &hdr))
+		return ZMESH_ERR_NOSPC;
+	if (!ext_w_be32(w, msg->tx_id) ||
+	    !ext_w_be32(w, msg->cfg_rev) ||
+	    !ext_w_be16(w, msg->primary_vid) ||
+	    !ext_w_u8(w, cnt))
+		return ZMESH_ERR_NOSPC;
+	for (i = 0U; i < cnt; ++i) {
+		const struct zmesh_wire_ac_vap *v = &msg->vaps[i];
+		if (!ext_w_u8(w, v->slot_idx) ||
+		    !ext_w_u8(w, v->band_mask) ||
+		    !ext_w_u8(w, v->akm_mask) ||
+		    !ext_w_u8(w, v->vap_flags) ||
+		    !ext_w_be16(w, v->vlan_id) ||
+		    !ext_w_be16(w, v->mdid) ||
+		    !ext_w_u8(w, v->max_sta) ||
+		    !ext_w_be32(w, v->rate_ul_kbps) ||
+		    !ext_w_be32(w, v->rate_dl_kbps) ||
+		    !ext_w_lstr(w, v->ssid, 32U) ||
+		    !ext_w_lstr(w, v->passphrase, 64U))
+			return ZMESH_ERR_NOSPC;
+	}
+	return ext_end_tlv(w, hdr);
+}
+
+zmesh_err_t zmesh_ext_parse_ac_vap_plan(const uint8_t *payload, size_t len,
+					struct zmesh_ext_ac_vap_plan_msg *out)
+{
+	size_t off = 11U;
+	uint8_t cnt, i;
+
+	if (!payload || !out || len < 11U)
+		return ZMESH_ERR_PARSE;
+	memset(out, 0, sizeof(*out));
+	out->tx_id       = get_be32(payload);
+	out->cfg_rev     = get_be32(payload + 4U);
+	out->primary_vid = get_be16(payload + 8U);
+	cnt              = payload[10];
+	if (cnt > ZMESH_WIRE_MAX_AC_VAPS)
+		return ZMESH_ERR_PARSE;
+	for (i = 0U; i < cnt; ++i) {
+		struct zmesh_wire_ac_vap *v = &out->vaps[i];
+		if (off + 17U > len)
+			return ZMESH_ERR_PARSE;
+		v->slot_idx     = payload[off];
+		v->band_mask    = payload[off + 1U];
+		v->akm_mask     = payload[off + 2U];
+		v->vap_flags    = payload[off + 3U];
+		v->vlan_id      = get_be16(payload + off + 4U);
+		v->mdid         = get_be16(payload + off + 6U);
+		v->max_sta      = payload[off + 8U];
+		v->rate_ul_kbps = get_be32(payload + off + 9U);
+		v->rate_dl_kbps = get_be32(payload + off + 13U);
+		off += 17U;
+		if (!ext_r_lstr(payload, len, &off, v->ssid, sizeof(v->ssid)) ||
+		    !ext_r_lstr(payload, len, &off, v->passphrase, sizeof(v->passphrase)))
+			return ZMESH_ERR_PARSE;
+	}
+	out->vap_count = cnt;
+	return ZMESH_OK;
+}
+
+zmesh_err_t zmesh_ext_put_ac_port_vlan(struct zmesh_cmdu_writer *w,
+				       const struct zmesh_ext_ac_port_vlan_msg *msg,
+				       uint8_t flags)
+{
+	size_t hdr;
+	uint8_t cnt, i;
+
+	if (!w || !msg)
+		return ZMESH_ERR_INVAL;
+	cnt = (msg->port_count > ZMESH_WIRE_MAX_AC_PORTS) ?
+	      (uint8_t)ZMESH_WIRE_MAX_AC_PORTS : msg->port_count;
+	if (!ext_begin_tlv(w, ZMESH_EXT_SUB_AC_PORT_VLAN, flags, &hdr))
+		return ZMESH_ERR_NOSPC;
+	if (!ext_w_be32(w, msg->tx_id) ||
+	    !ext_w_be16(w, msg->mgmt_vid) ||
+	    !ext_w_u8(w, cnt))
+		return ZMESH_ERR_NOSPC;
+	for (i = 0U; i < cnt; ++i) {
+		const struct zmesh_wire_ac_port_vlan *p = &msg->ports[i];
+		uint8_t tc = (p->tagged_count > 8U) ? 8U : p->tagged_count;
+		uint8_t k;
+		if (!ext_w_u8(w, p->port_slot) ||
+		    !ext_w_u8(w, p->mode) ||
+		    !ext_w_be16(w, p->pvid) ||
+		    !ext_w_u8(w, p->poe_admin) ||
+		    !ext_w_u8(w, tc))
+			return ZMESH_ERR_NOSPC;
+		for (k = 0U; k < tc; ++k) {
+			if (!ext_w_be16(w, p->tagged_vids[k]))
+				return ZMESH_ERR_NOSPC;
+		}
+		if (!ext_w_lstr(w, p->ifname, 15U))
+			return ZMESH_ERR_NOSPC;
+	}
+	return ext_end_tlv(w, hdr);
+}
+
+zmesh_err_t zmesh_ext_parse_ac_port_vlan(const uint8_t *payload, size_t len,
+					 struct zmesh_ext_ac_port_vlan_msg *out)
+{
+	size_t off = 7U;
+	uint8_t cnt, i;
+
+	if (!payload || !out || len < 7U)
+		return ZMESH_ERR_PARSE;
+	memset(out, 0, sizeof(*out));
+	out->tx_id    = get_be32(payload);
+	out->mgmt_vid = get_be16(payload + 4U);
+	cnt           = payload[6];
+	if (cnt > ZMESH_WIRE_MAX_AC_PORTS)
+		return ZMESH_ERR_PARSE;
+	for (i = 0U; i < cnt; ++i) {
+		struct zmesh_wire_ac_port_vlan *p = &out->ports[i];
+		uint8_t tc, k;
+		if (off + 6U > len)
+			return ZMESH_ERR_PARSE;
+		p->port_slot = payload[off];
+		p->mode      = payload[off + 1U];
+		p->pvid      = get_be16(payload + off + 2U);
+		p->poe_admin = payload[off + 4U];
+		tc           = payload[off + 5U];
+		off += 6U;
+		if (tc > 8U || off + (size_t)tc * 2U > len)
+			return ZMESH_ERR_PARSE;
+		p->tagged_count = tc;
+		for (k = 0U; k < tc; ++k) {
+			p->tagged_vids[k] = get_be16(payload + off);
+			off += 2U;
+		}
+		if (!ext_r_lstr(payload, len, &off, p->ifname, sizeof(p->ifname)))
+			return ZMESH_ERR_PARSE;
+	}
+	out->port_count = cnt;
+	return ZMESH_OK;
+}
+
+zmesh_err_t zmesh_ext_put_ac_qos_limit(struct zmesh_cmdu_writer *w,
+				       const struct zmesh_ext_ac_qos_limit_msg *msg,
+				       uint8_t flags)
+{
+	size_t hdr;
+
+	if (!w || !msg)
+		return ZMESH_ERR_INVAL;
+	if (!ext_begin_tlv(w, ZMESH_EXT_SUB_AC_QOS_LIMIT, flags, &hdr))
+		return ZMESH_ERR_NOSPC;
+	if (!ext_w_be32(w, msg->tx_id) ||
+	    !ext_w_u8(w, msg->scope) ||
+	    !ext_w_u8(w, msg->vap_slot) ||
+	    !ext_w_bytes(w, msg->sta_mac, 6U) ||
+	    !ext_w_be32(w, msg->ul_kbps) ||
+	    !ext_w_be32(w, msg->dl_kbps))
+		return ZMESH_ERR_NOSPC;
+	return ext_end_tlv(w, hdr);
+}
+
+zmesh_err_t zmesh_ext_parse_ac_qos_limit(const uint8_t *payload, size_t len,
+					 struct zmesh_ext_ac_qos_limit_msg *out)
+{
+	if (!payload || !out || len < 20U)
+		return ZMESH_ERR_PARSE;
+	memset(out, 0, sizeof(*out));
+	out->tx_id    = get_be32(payload);
+	out->scope    = payload[4];
+	out->vap_slot = payload[5];
+	memcpy(out->sta_mac, payload + 6U, 6U);
+	out->ul_kbps  = get_be32(payload + 12U);
+	out->dl_kbps  = get_be32(payload + 16U);
+	return ZMESH_OK;
+}
+
+zmesh_err_t zmesh_ext_put_ac_wids_report(struct zmesh_cmdu_writer *w,
+					 const struct zmesh_ext_ac_wids_report_msg *msg,
+					 uint8_t flags)
+{
+	size_t hdr;
+	uint8_t cnt, i;
+
+	if (!w || !msg)
+		return ZMESH_ERR_INVAL;
+	cnt = (msg->item_count > ZMESH_WIRE_MAX_WIDS_ITEMS) ?
+	      (uint8_t)ZMESH_WIRE_MAX_WIDS_ITEMS : msg->item_count;
+	if (!ext_begin_tlv(w, ZMESH_EXT_SUB_AC_WIDS_REPORT, flags, &hdr))
+		return ZMESH_ERR_NOSPC;
+	if (!ext_w_u8(w, cnt))
+		return ZMESH_ERR_NOSPC;
+	for (i = 0U; i < cnt; ++i) {
+		const struct zmesh_wire_wids_item *it = &msg->items[i];
+		if (!ext_w_bytes(w, it->bssid, 6U) ||
+		    !ext_w_u8(w, it->channel) ||
+		    !ext_w_u8(w, (uint8_t)it->rssi_dbm) ||
+		    !ext_w_u8(w, it->kind) ||
+		    !ext_w_lstr(w, it->ssid, 32U))
+			return ZMESH_ERR_NOSPC;
+	}
+	return ext_end_tlv(w, hdr);
+}
+
+zmesh_err_t zmesh_ext_parse_ac_wids_report(const uint8_t *payload, size_t len,
+					   struct zmesh_ext_ac_wids_report_msg *out)
+{
+	size_t off = 1U;
+	uint8_t cnt, i;
+
+	if (!payload || !out || len < 1U)
+		return ZMESH_ERR_PARSE;
+	memset(out, 0, sizeof(*out));
+	cnt = payload[0];
+	if (cnt > ZMESH_WIRE_MAX_WIDS_ITEMS)
+		return ZMESH_ERR_PARSE;
+	for (i = 0U; i < cnt; ++i) {
+		struct zmesh_wire_wids_item *it = &out->items[i];
+		if (off + 9U > len)
+			return ZMESH_ERR_PARSE;
+		memcpy(it->bssid, payload + off, 6U);
+		it->channel  = payload[off + 6U];
+		it->rssi_dbm = (int8_t)payload[off + 7U];
+		it->kind     = payload[off + 8U];
+		off += 9U;
+		if (!ext_r_lstr(payload, len, &off, it->ssid, sizeof(it->ssid)))
+			return ZMESH_ERR_PARSE;
+	}
+	out->item_count = cnt;
+	return ZMESH_OK;
+}
+
 /*
- * ZMesh-Ext SubType 0x0C (ZMESH_EXT_SUB_RADIO_CFG)
- *   body: band_bit(1) + mask(1) + channel(1) + htmode_len(1) + [htmode]
- *         + [power_dbm if mask bit2] + [disabled if mask bit4]
- *   channel=0 means auto (agent removes the channel UCI option); htmode_len=0
- *   with HAS_HTMODE set, or htmode=="auto", means remove the htmode option;
- *   power_dbm=0 means remove the txpower option (follow driver auto);
- *   disabled=1 turns the radio off, 0 turns it back on.
- *   Optional bytes are appended after htmode in fixed order (power, disabled)
- *   so old agents parse the fixed prefix and ignore the appended bytes, and
- *   new agents against old frames see the mask bits clear and skip them.
+ * FG-AC-05: WFA Multi-AP R2 §17.2.48 Default 802.1Q Settings TLV (0xB5) &
+ *           §17.2.49 Traffic Separation Policy TLV (0xB6) mandatory pair.
  */
+zmesh_err_t zmesh_1905_append_traffic_sep_tlvs(struct zmesh_cmdu_writer *w,
+					       uint16_t primary_vid,
+					       uint8_t default_pcp,
+					       const struct zmesh_1905_tsep_ssid *ssids,
+					       size_t ssid_count)
+{
+	uint8_t def_q[3];
+	size_t hdr_off, i;
+	uint8_t written = 0U;
+
+	if (!w || primary_vid < 1U || primary_vid > 4094U ||
+	    (ssid_count > 0U && !ssids))
+		return ZMESH_ERR_INVAL;
+
+	/* 1. Mandatory Default 802.1Q Settings TLV (0xB5): Primary VID (BE16) + Default PCP (bits 7..5) */
+	put_be16(def_q, primary_vid);
+	def_q[2] = (uint8_t)((default_pcp & 0x07U) << 5);
+	if (zmesh_cmdu_put_tlv(w, ZMESH_TLV_DEFAULT_8021Q_SETTINGS, def_q, 3U) != ZMESH_OK)
+		return ZMESH_ERR_NOSPC;
+
+	/* 2. Traffic Separation Policy TLV (0xB6): num_ssids(1) + N * (slen(1) + ssid + vid_be16(2)) */
+	if (w->overflow || w->len + 3U + 1U + 3U > w->cap) {
+		w->overflow = true;
+		return ZMESH_ERR_NOSPC;
+	}
+	hdr_off = w->len;
+	w->buf[w->len++] = ZMESH_TLV_TRAFFIC_SEP_POLICY;
+	w->buf[w->len++] = 0U;
+	w->buf[w->len++] = 0U;
+	w->buf[w->len++] = 0U;
+
+	for (i = 0U; i < ssid_count && written < ZMESH_WIRE_MAX_TSEP_SSIDS; ++i) {
+		size_t slen = strnlen(ssids[i].ssid, 32U);
+		if (slen == 0U || ssids[i].vlan_id > 4094U)
+			continue;
+		if (!ext_w_u8(w, (uint8_t)slen) ||
+		    !ext_w_bytes(w, ssids[i].ssid, slen) ||
+		    !ext_w_be16(w, ssids[i].vlan_id))
+			return ZMESH_ERR_NOSPC;
+		written++;
+	}
+	w->buf[hdr_off + 3U] = written;
+	put_be16(w->buf + hdr_off + 1U, (uint16_t)(w->len - (hdr_off + 3U)));
+	return ZMESH_OK;
+}
+
+zmesh_err_t zmesh_1905_parse_traffic_sep_tlvs(const struct zmesh_tlv_index *tlvs,
+					      uint16_t *primary_vid_out,
+					      uint8_t *default_pcp_out,
+					      struct zmesh_1905_tsep_ssid *ssids_out,
+					      size_t max_ssids,
+					      size_t *count_out)
+{
+	const struct zmesh_tlv_span *sp_q, *sp_t;
+	uint16_t pvid;
+	size_t off = 1U, out_n = 0U;
+	uint8_t cnt, i;
+
+	if (count_out)
+		*count_out = 0U;
+	if (!tlvs || !primary_vid_out)
+		return ZMESH_ERR_INVAL;
+	sp_q = zmesh_tlv_find(tlvs, ZMESH_TLV_DEFAULT_8021Q_SETTINGS);
+	sp_t = zmesh_tlv_find(tlvs, ZMESH_TLV_TRAFFIC_SEP_POLICY);
+	/* FG-AC-05: Reject 0xB6 when mandatory companion 0xB5 is missing or invalid */
+	if (!sp_q || sp_q->len < 3U)
+		return sp_t ? ZMESH_ERR_PARSE : ZMESH_ERR_NOENT;
+	pvid = (uint16_t)(get_be16(sp_q->val) & 0x0FFFU);
+	if (pvid < 1U || pvid > 4094U)
+		return ZMESH_ERR_PARSE;
+	*primary_vid_out = pvid;
+	if (default_pcp_out)
+		*default_pcp_out = (uint8_t)((sp_q->val[2] >> 5) & 0x07U);
+	if (!sp_t)
+		return ZMESH_OK;
+	if (sp_t->len < 1U)
+		return ZMESH_ERR_PARSE;
+	cnt = sp_t->val[0];
+	for (i = 0U; i < cnt; ++i) {
+		uint8_t slen;
+		uint16_t vid;
+		if (off >= sp_t->len)
+			return ZMESH_ERR_PARSE;
+		slen = sp_t->val[off++];
+		if (slen == 0U || slen > 32U || off + slen + 2U > sp_t->len)
+			return ZMESH_ERR_PARSE;
+		vid = (uint16_t)(get_be16(sp_t->val + off + slen) & 0x0FFFU);
+		if (vid > 4094U)
+			return ZMESH_ERR_PARSE;
+		if (ssids_out && out_n < max_ssids) {
+			memset(&ssids_out[out_n], 0, sizeof(ssids_out[out_n]));
+			memcpy(ssids_out[out_n].ssid, sp_t->val + off, slen);
+			ssids_out[out_n].ssid[slen] = '\0';
+			ssids_out[out_n].vlan_id = vid;
+			out_n++;
+		}
+		off += (size_t)slen + 2U;
+	}
+	if (count_out)
+		*count_out = out_n;
+	return ZMESH_OK;
+}
+
+/* === Merged OS v1.1 wire codecs (0x0C..0x13, 0x8006, topo_notif, ZTE DevIdenExt) === */
+zmesh_err_t zmesh_ext_put_led_ctrl(struct zmesh_cmdu_writer *w, uint8_t mode,
+				   uint16_t seconds, uint8_t flags)
+{
+	uint8_t body[3];
+
+	body[0] = mode;
+	put_be16(body + 1, seconds);
+	return put_ext_tlv(w, ZMESH_EXT_SUB_LED_CTRL, flags, body, (uint16_t)sizeof(body));
+}
+
+zmesh_err_t zmesh_ext_put_node_reboot(struct zmesh_cmdu_writer *w, uint8_t delay_sec,
+				      uint8_t flags)
+{
+	uint8_t body[1];
+
+	body[0] = delay_sec;
+	return put_ext_tlv(w, ZMESH_EXT_SUB_NODE_REBOOT, flags, body, 1U);
+}
+
+zmesh_err_t zmesh_ext_put_fw_upgrade(struct zmesh_cmdu_writer *w, uint8_t keep_cfg,
+				     uint32_t size, const uint8_t sha256[32],
+				     const char *url, uint8_t flags)
+{
+	uint8_t body[38 + 192];
+	size_t ulen;
+
+	if (!url || !sha256)
+		return ZMESH_ERR_INVAL;
+	ulen = strnlen(url, 191U);
+	body[0] = keep_cfg ? 1U : 0U;
+	put_be32(body + 1, size);
+	memcpy(body + 5, sha256, 32U);
+	body[37] = (uint8_t)ulen;
+	if (ulen > 0U)
+		memcpy(body + 38, url, ulen);
+	return put_ext_tlv(w, ZMESH_EXT_SUB_FW_UPGRADE, flags, body,
+			   (uint16_t)(38U + ulen));
+}
+
+zmesh_err_t zmesh_ext_put_fw_status(struct zmesh_cmdu_writer *w, uint8_t stage,
+				    uint8_t err_code, const char *msg, uint8_t flags)
+{
+	uint8_t body[3 + 96];
+	size_t mlen = msg ? strnlen(msg, 95U) : 0U;
+
+	body[0] = stage;
+	body[1] = err_code;
+	body[2] = (uint8_t)mlen;
+	if (mlen > 0U)
+		memcpy(body + 3, msg, mlen);
+	return put_ext_tlv(w, ZMESH_EXT_SUB_FW_STATUS, flags, body,
+			   (uint16_t)(3U + mlen));
+}
+
+bool zmesh_ext_parse_led_ctrl(const uint8_t *payload, size_t len,
+			      uint8_t *mode_out, uint16_t *seconds_out)
+{
+	if (!payload || len < 3U)
+		return false;
+	if (mode_out)
+		*mode_out = payload[0];
+	if (seconds_out)
+		*seconds_out = (uint16_t)(((uint16_t)payload[1] << 8) | payload[2]);
+	return true;
+}
+
+bool zmesh_ext_parse_node_reboot(const uint8_t *payload, size_t len,
+				 uint8_t *delay_out)
+{
+	if (!payload || len < 1U)
+		return false;
+	if (delay_out)
+		*delay_out = payload[0];
+	return true;
+}
+
+zmesh_err_t zmesh_ext_parse_fw_upgrade(const uint8_t *payload, size_t len,
+				       uint8_t *keep_out, uint32_t *size_out,
+				       uint8_t sha_out[32], char *url_out, size_t url_cap)
+{
+	size_t ulen;
+
+	if (!payload || len < 38U)
+		return ZMESH_ERR_PARSE;
+	ulen = payload[37];
+	if (ulen > len - 38U || ulen >= url_cap)
+		return ZMESH_ERR_NOSPC;
+	if (keep_out)
+		*keep_out = payload[0] ? 1U : 0U;
+	if (size_out)
+		*size_out = get_be32(payload + 1);
+	if (sha_out)
+		memcpy(sha_out, payload + 5, 32U);
+	if (url_out) {
+		if (ulen > 0U)
+			memcpy(url_out, payload + 38, ulen);
+		url_out[ulen] = '\0';
+	}
+	return ZMESH_OK;
+}
+
+bool zmesh_ext_parse_fw_status(const uint8_t *payload, size_t len,
+			       uint8_t *stage_out, uint8_t *err_out,
+			       char *msg_out, size_t msg_cap)
+{
+	size_t mlen;
+
+	if (!payload || len < 3U)
+		return false;
+	mlen = payload[2];
+	if (mlen > len - 3U)
+		mlen = len - 3U;
+	if (stage_out)
+		*stage_out = payload[0];
+	if (err_out)
+		*err_out = payload[1];
+	if (msg_out && msg_cap > 0U) {
+		if (mlen >= msg_cap)
+			mlen = msg_cap - 1U;
+		if (mlen > 0U)
+			memcpy(msg_out, payload + 3, mlen);
+		msg_out[mlen] = '\0';
+	}
+	return true;
+}
+
+void zmesh_read_os_version(char *out, size_t out_sz)
+{
+	FILE *fp;
+	char line[192];
+	char id[48] = "", rel[48] = "", rev[48] = "";
+
+	if (!out || out_sz == 0U)
+		return;
+	out[0] = '\0';
+	fp = fopen("/usr/share/xiaoqiang/xiaoqiang_version", "r");
+	if (fp) {
+		while (fgets(line, sizeof(line), fp)) {
+			char *p = line + strspn(line, " \t");
+			char *q;
+			size_t n;
+			if (strncmp(p, "option ROM", 10U) != 0)
+				continue;
+			p += 10U;
+			if (*p != ' ' && *p != '\t')
+				continue;
+			p += strspn(p, " \t");
+			p[strcspn(p, "\r\n")] = '\0';
+			if (p[0] == '\'' || p[0] == '"') {
+				q = p + 1;
+				n = strlen(q);
+				if (n > 0U && (q[n - 1U] == '\'' || q[n - 1U] == '"'))
+					q[n - 1U] = '\0';
+				p = q;
+			}
+			if (p[0]) {
+				(void)snprintf(out, out_sz, "MiWiFi %s", p);
+				fclose(fp);
+				return;
+			}
+		}
+		fclose(fp);
+	}
+	fp = fopen("/etc/openwrt_release", "r");
+	if (fp) {
+		while (fgets(line, sizeof(line), fp)) {
+			char *p, *q;
+			size_t n;
+			p = strchr(line, '=');
+			if (!p)
+				continue;
+			*p++ = '\0';
+			p[strcspn(p, "\r\n")] = '\0';
+			if (p[0] == '\'' || p[0] == '"') {
+				q = p + 1;
+				n = strlen(q);
+				if (n > 0U && (q[n - 1U] == '\'' || q[n - 1U] == '"'))
+					q[n - 1U] = '\0';
+				p = q;
+			}
+			if (strcmp(line, "DISTRIB_DESCRIPTION") == 0) {
+				(void)snprintf(out, out_sz, "%s", p);
+				fclose(fp);
+				return;
+			} else if (strcmp(line, "DISTRIB_ID") == 0) {
+				(void)snprintf(id, sizeof(id), "%s", p);
+			} else if (strcmp(line, "DISTRIB_RELEASE") == 0) {
+				(void)snprintf(rel, sizeof(rel), "%s", p);
+			} else if (strcmp(line, "DISTRIB_REVISION") == 0) {
+				(void)snprintf(rev, sizeof(rev), "%s", p);
+			}
+		}
+		fclose(fp);
+	}
+	if (id[0] || rel[0] || rev[0]) {
+		(void)snprintf(out, out_sz, "%s %s %s", id, rel, rev);
+		return;
+	}
+	fp = fopen("/etc/openwrt_version", "r");
+	if (fp) {
+		if (fgets(line, sizeof(line), fp)) {
+			line[strcspn(line, "\r\n")] = '\0';
+			(void)snprintf(out, out_sz, "%s", line);
+		}
+		fclose(fp);
+	}
+}
+
 zmesh_err_t zmesh_ext_put_radio_cfg(struct zmesh_cmdu_writer *w,
 				    const struct zmesh_ext_radio_cfg_msg *msg,
 				    uint8_t flags)
@@ -3778,17 +4469,529 @@ zmesh_err_t zmesh_ext_parse_radio_cfg(const uint8_t *payload, size_t len,
 		memcpy(out->htmode, payload + 4, hlen);
 	out->htmode[hlen] = '\0';
 	off = 4U + (size_t)hlen;
-	if (out->mask & ZMESH_EXT_RCFG_HAS_POWER) {
-		if (off < len)
-			out->power_dbm = payload[off++];
-		else
-			out->mask &= (uint8_t)~ZMESH_EXT_RCFG_HAS_POWER;
+	if ((out->mask & ZMESH_EXT_RCFG_HAS_POWER) && off < len)
+		out->power_dbm = payload[off++];
+	if ((out->mask & ZMESH_EXT_RCFG_HAS_DISABLED) && off < len)
+		out->disabled = payload[off];
+	return ZMESH_OK;
+}
+
+zmesh_err_t zmesh_ext_put_beacon_req(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_beacon_req_ir *req,
+				     uint8_t flags)
+{
+	uint8_t body[15 + 32];
+	size_t slen;
+
+	if (!w || !req || zmesh_mac_is_zero(req->sta_mac))
+		return ZMESH_ERR_INVAL;
+	slen = strnlen(req->ssid, 32U);
+	memcpy(body, req->sta_mac, 6U);
+	memcpy(body + 6U, req->src_bssid, 6U);
+	body[12] = req->op_class;
+	body[13] = req->channel;
+	body[14] = (uint8_t)slen;
+	if (slen > 0U)
+		memcpy(body + 15U, req->ssid, slen);
+	return put_ext_tlv(w, ZMESH_EXT_SUB_BEACON_REQ, flags, body,
+			   (uint16_t)(15U + slen));
+}
+
+zmesh_err_t zmesh_ext_parse_beacon_req(const uint8_t *payload, size_t len,
+				       struct zmesh_beacon_req_ir *out)
+{
+	size_t slen;
+
+	if (!payload || !out || len < 15U)
+		return ZMESH_ERR_PARSE;
+	slen = payload[14];
+	if (slen > 32U || 15U + slen > len)
+		return ZMESH_ERR_PARSE;
+	memset(out, 0, sizeof(*out));
+	memcpy(out->sta_mac, payload, 6U);
+	memcpy(out->src_bssid, payload + 6U, 6U);
+	out->op_class = payload[12];
+	out->channel  = payload[13];
+	if (slen > 0U)
+		memcpy(out->ssid, payload + 15U, slen);
+	out->ssid[slen] = '\0';
+	return ZMESH_OK;
+}
+
+zmesh_err_t zmesh_ext_put_beacon_rep(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_beacon_rep_ir *rep,
+				     uint8_t flags)
+{
+	uint8_t body[7 + ZMESH_BEACON_REP_MAX_ITEMS * 8U];
+	uint8_t cnt, i;
+	size_t off = 7U;
+
+	if (!w || !rep || zmesh_mac_is_zero(rep->sta_mac))
+		return ZMESH_ERR_INVAL;
+	cnt = (rep->count > ZMESH_BEACON_REP_MAX_ITEMS) ? ZMESH_BEACON_REP_MAX_ITEMS : rep->count;
+	memcpy(body, rep->sta_mac, 6U);
+	body[6] = cnt;
+	for (i = 0U; i < cnt; ++i) {
+		int rcpi = ((int)rep->items[i].rssi_dbm + 110) * 2;
+		if (rcpi < 1)
+			rcpi = 1;
+		else if (rcpi > 219)
+			rcpi = 219;
+		memcpy(body + off, rep->items[i].bssid, 6U);
+		body[off + 6U] = (uint8_t)rcpi;
+		body[off + 7U] = rep->items[i].channel;
+		off += 8U;
 	}
-	if (out->mask & ZMESH_EXT_RCFG_HAS_DISABLED) {
-		if (off < len)
-			out->disabled = payload[off++];
+	return put_ext_tlv(w, ZMESH_EXT_SUB_BEACON_REP, flags, body, (uint16_t)off);
+}
+
+zmesh_err_t zmesh_ext_parse_beacon_rep(const uint8_t *payload, size_t len,
+				       struct zmesh_beacon_rep_ir *out)
+{
+	uint8_t cnt, i;
+	size_t off = 7U;
+
+	if (!payload || !out || len < 7U)
+		return ZMESH_ERR_PARSE;
+	cnt = payload[6];
+	if (cnt > ZMESH_BEACON_REP_MAX_ITEMS || 7U + (size_t)cnt * 8U > len)
+		return ZMESH_ERR_PARSE;
+	memset(out, 0, sizeof(*out));
+	memcpy(out->sta_mac, payload, 6U);
+	out->count = cnt;
+	for (i = 0U; i < cnt; ++i, off += 8U) {
+		uint8_t rcpi = payload[off + 6U];
+		memcpy(out->items[i].bssid, payload + off, 6U);
+		if (rcpi == 0U || rcpi >= 220U)
+			out->items[i].rssi_dbm = ZMESH_RSSI_INVALID;
 		else
-			out->mask &= (uint8_t)~ZMESH_EXT_RCFG_HAS_DISABLED;
+			out->items[i].rssi_dbm = (int8_t)((int)rcpi / 2 - 110);
+		out->items[i].channel = payload[off + 7U];
 	}
 	return ZMESH_OK;
 }
+
+static int hex_nib(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+size_t zmesh_build_11k_beacon_req_hex(uint8_t op_class, uint8_t channel,
+				      const char *ssid,
+				      char *hex_out, size_t hex_cap)
+{
+	static const char k_hx[] = "0123456789abcdef";
+	uint8_t buf[13 + 34 + 3];
+	size_t len = 0U, slen = 0U, i;
+
+	if (!hex_out || hex_cap < 34U)
+		return 0U;
+	buf[len++] = op_class ? op_class : 115U;
+	buf[len++] = channel;
+	buf[len++] = 0x00U; /* rand interval LE */
+	buf[len++] = 0x00U;
+	buf[len++] = 0x32U; /* duration = 50 TU LE */
+	buf[len++] = 0x00U;
+	buf[len++] = 0x01U; /* active scan mode */
+	memset(buf + len, 0xff, 6U); /* wildcard BSSID */
+	len += 6U;
+
+	if (ssid && ssid[0]) {
+		slen = strnlen(ssid, 32U);
+		buf[len++] = 0x00U; /* SSID subelement ID */
+		buf[len++] = (uint8_t)slen;
+		memcpy(buf + len, ssid, slen);
+		len += slen;
+	}
+	/* Reporting Detail subelement: 0 = no fixed-len/elements */
+	buf[len++] = 0x02U;
+	buf[len++] = 0x01U;
+	buf[len++] = 0x00U;
+
+	if (len * 2U + 1U > hex_cap)
+		return 0U;
+	for (i = 0U; i < len; ++i) {
+		hex_out[i * 2U]      = k_hx[(buf[i] >> 4) & 0x0fU];
+		hex_out[i * 2U + 1U] = k_hx[buf[i] & 0x0fU];
+	}
+	hex_out[len * 2U] = '\0';
+	return len * 2U;
+}
+
+bool zmesh_parse_11k_beacon_resp_line(const char *line,
+				      uint8_t sta_mac_out[6],
+				      uint8_t bssid_out[6],
+				      int8_t *rssi_dbm_out,
+				      uint8_t *channel_out)
+{
+	const char *p = line, *tok_end;
+	char mac_s[18];
+	uint8_t raw[21];
+	unsigned mode;
+	size_t mlen, i;
+
+	if (!line || !sta_mac_out || !bssid_out || !rssi_dbm_out || !channel_out)
+		return false;
+	if (strncmp(p, "BEACON-RESP-RX ", 15U) == 0)
+		p += 15U;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	tok_end = strchr(p, ' ');
+	if (!tok_end)
+		return false;
+	mlen = (size_t)(tok_end - p);
+	if (mlen != 17U)
+		return false;
+	memcpy(mac_s, p, 17U);
+	mac_s[17] = '\0';
+	if (!zmesh_parse_mac(mac_s, sta_mac_out))
+		return false;
+
+	/* skip dialog token */
+	p = tok_end;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	while (*p != '\0' && *p != ' ' && *p != '\t')
+		p++;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (*p == '\0')
+		return false;
+	mode = 0U;
+	{
+		const char *mp = p;
+		while (*mp != '\0' && *mp != ' ' && *mp != '\t') {
+			int d = hex_nib(*mp++);
+			if (d < 0)
+				return false;
+			mode = (mode << 4) | (unsigned)d;
+		}
+	}
+	if (mode != 0U)
+		return false;
+
+	/* advance to hex body */
+	while (*p != '\0' && *p != ' ' && *p != '\t')
+		p++;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	for (i = 0U; i < sizeof(raw); ++i) {
+		int hi = hex_nib(p[i * 2U]);
+		int lo;
+		if (hi < 0)
+			return false;
+		lo = hex_nib(p[i * 2U + 1U]);
+		if (lo < 0)
+			return false;
+		raw[i] = (uint8_t)((hi << 4) | lo);
+	}
+	if (raw[13] == 0U || raw[13] >= 220U)
+		return false;
+	{
+		int dbm = (int)raw[13] / 2 - 110;
+		if (dbm <= -105 || dbm >= -10)
+			return false;
+		*rssi_dbm_out = (int8_t)dbm;
+	}
+	*channel_out = raw[1];
+	memcpy(bssid_out, raw + 15U, 6U);
+	if (zmesh_mac_is_zero(bssid_out))
+		return false;
+	return true;
+}
+
+bool zmesh_parse_wifitool_bcnrpt_line(const char *line,
+				      uint8_t bssid_out[6],
+				      int8_t *rssi_dbm_out,
+				      uint8_t *channel_out)
+{
+	const char *p = line;
+	uint8_t bssid[6];
+	unsigned ch = 0U, rcpi = 0U;
+	size_t i;
+	int dbm;
+
+	if (!p || !bssid_out)
+		return false;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	for (i = 0U; i < 6U; ++i) {
+		unsigned val = 0U;
+		int digits = 0;
+		while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+			int d = hex_nib(*p++);
+			if (d < 0 || digits >= 2)
+				return false;
+			val = (val << 4) | (unsigned)d;
+			digits++;
+		}
+		if (digits == 0)
+			return false;
+		bssid[i] = (uint8_t)val;
+		while (*p == ' ' || *p == '\t')
+			p++;
+	}
+	if (zmesh_mac_is_zero(bssid) || (bssid[0] & 1U) != 0U)
+		return false;
+
+	if (*p < '0' || *p > '9')
+		return false;
+	while (*p >= '0' && *p <= '9') {
+		ch = ch * 10U + (unsigned)(*p - '0');
+		if (ch > 233U)
+			return false;
+		p++;
+	}
+	if (ch == 0U || (*p != ' ' && *p != '\t'))
+		return false;
+	while (*p == ' ' || *p == '\t')
+		p++;
+
+	if (*p < '0' || *p > '9')
+		return false;
+	while (*p >= '0' && *p <= '9') {
+		rcpi = rcpi * 10U + (unsigned)(*p - '0');
+		if (rcpi > 220U)
+			return false;
+		p++;
+	}
+	if (rcpi == 0U || (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n'))
+		return false;
+
+	dbm = (int)(rcpi / 2U) - 110;
+	if (dbm < -120)
+		dbm = -120;
+	if (dbm > -10)
+		dbm = -10;
+	memcpy(bssid_out, bssid, 6U);
+	if (rssi_dbm_out)
+		*rssi_dbm_out = (int8_t)dbm;
+	if (channel_out)
+		*channel_out = (uint8_t)ch;
+	return true;
+}
+
+zmesh_err_t zmesh_ext_put_wsc_reject(struct zmesh_cmdu_writer *w,
+				     uint8_t reason, uint8_t wps_gate, uint8_t flags)
+{
+	uint8_t body[2];
+
+	body[0] = reason;
+	body[1] = wps_gate ? 1U : 0U;
+	return put_ext_tlv(w, ZMESH_EXT_SUB_WSC_REJECT, flags, body, (uint16_t)sizeof(body));
+}
+
+zmesh_err_t zmesh_1905_build_topo_notification(uint8_t *buf, size_t cap, size_t *out_len,
+					       uint16_t mid, const uint8_t al_mac[6])
+{
+	struct zmesh_cmdu_writer w;
+
+	if (!buf || !al_mac)
+		return ZMESH_ERR_INVAL;
+	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_TOPO_NOTIFICATION, mid,
+			(uint8_t)(ZMESH_1905_FLAG_LAST_FRAG | ZMESH_1905_FLAG_RELAY));
+	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AL_MAC, al_mac, 6U);
+	return zmesh_cmdu_finish(&w, out_len);
+}
+
+static uint8_t zmesh_opclass_for_channel(uint8_t ch, uint16_t bw)
+{
+	if (ch <= 13U) {
+		if (bw == 40U)
+			return (ch <= 7U) ? 83U : 84U;
+		return 81U;
+	}
+	if (ch == 14U)
+		return 82U;
+	if (bw >= 160U)
+		return 129U;
+	if (bw >= 80U)
+		return 128U;
+	if (bw == 40U) {
+		if (ch >= 149U)
+			return 126U;
+		if (ch >= 52U && ch <= 64U)
+			return 119U;
+		return 116U;
+	}
+	if (ch >= 149U)
+		return 125U;
+	if (ch >= 100U && ch <= 144U)
+		return 121U;
+	if (ch >= 52U && ch <= 64U)
+		return 118U;
+	return 115U;
+}
+
+zmesh_err_t zmesh_1905_build_channel_sel_req(uint8_t *buf, size_t cap, size_t *out_len,
+					     uint16_t mid,
+					     const uint8_t src_al[6],
+					     const uint8_t dst_al[6],
+					     const uint8_t radio_id[6],
+					     uint8_t band, uint8_t channel,
+					     uint16_t bw_mhz,
+					     int8_t txpower_dbm)
+{
+	struct zmesh_cmdu_writer w;
+	uint8_t pref[16];
+	uint8_t tp[7];
+	zmesh_err_t rc;
+
+	(void)band;
+	if (!buf || !src_al || !dst_al || !radio_id)
+		return ZMESH_ERR_INVAL;
+	if (channel == 0U && txpower_dbm == 0)
+		return ZMESH_ERR_INVAL;
+
+	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_CHANNEL_SEL_REQ, mid,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	if (channel > 0U) {
+		memcpy(pref, radio_id, 6U);
+		pref[6] = 1U;
+		pref[7] = zmesh_opclass_for_channel(channel, bw_mhz);
+		pref[8] = 1U;
+		pref[9] = channel;
+		pref[10] = 0xF0U; /* preference 15, reason 0 */
+		rc = zmesh_cmdu_put_tlv(&w, ZMESH_TLV_CHANNEL_PREFERENCE, pref, 11U);
+		if (rc != ZMESH_OK)
+			return rc;
+	}
+	if (txpower_dbm != 0) {
+		memcpy(tp, radio_id, 6U);
+		tp[6] = (uint8_t)txpower_dbm;
+		rc = zmesh_cmdu_put_tlv(&w, ZMESH_TLV_TRANSMIT_POWER_LIMIT, tp, sizeof(tp));
+		if (rc != ZMESH_OK)
+			return rc;
+	}
+	return zmesh_cmdu_finish(&w, out_len);
+}
+
+int zmesh_1905_parse_channel_sel_resp(const struct zmesh_tlv_index *tlvs,
+				      uint8_t *radio_id_out, uint8_t *code_out)
+{
+	uint16_t i;
+
+	if (!tlvs)
+		return 0;
+	for (i = 0U; i < tlvs->count; ++i) {
+		const struct zmesh_tlv_span *t = &tlvs->items[i];
+		if (t->type != ZMESH_TLV_CHANNEL_SEL_RESP || t->len < 7U)
+			continue;
+		if (radio_id_out)
+			memcpy(radio_id_out, t->val, 6U);
+		if (code_out)
+			*code_out = t->val[6];
+		return 1;
+	}
+	return 0;
+}
+
+static size_t build_zte_dev_iden_ext_val(uint8_t vbuf[256],
+					 const uint8_t al_mac[6],
+					 const char *model,
+					 const char *market_sign)
+{
+	static const uint8_t zte_oui[3] = { 0x00U, 0x19U, 0xC6U };
+	const char *mdl = (model && model[0]) ? model : "ZMesh";
+	const char *msign = (market_sign && market_sign[0]) ? market_sign : "8000";
+	size_t mlen = strnlen(mdl, 48U);
+	size_t slen = strnlen(msign, 15U);
+	size_t voff = 0U, sub40_hdr, sub40_start;
+
+	memcpy(vbuf, zte_oui, 3U);
+	vbuf[3] = 0x02U;
+	vbuf[4] = 0x00U;
+	vbuf[5] = 0x09U;
+	voff = 6U;
+
+	/* Sub-TLV 0x40 (VendorDevIdenExt): match the stock ZTE layout seen
+	 * from a BE3600 Pro 0x0007: serial[128], empty string, model, "ZTE",
+	 * market_sign, empty string, BE32 0x00000080, then 9 reserved zero
+	 * bytes.  Stock model names are 12 bytes, giving a 165-byte payload;
+	 * pad shorter model names with zeros so the outer value is 180 bytes. */
+	sub40_hdr = voff;
+	vbuf[voff++] = 0x40U;
+	voff += 2U; /* reserve 2B BE sub-length */
+	sub40_start = voff;
+
+	memset(vbuf + voff, 0, 128U);
+	(void)snprintf((char *)(vbuf + voff), 64U, "ZWRT%02X%02X%02X%02X%02X%02X",
+		       al_mac[0], al_mac[1], al_mac[2],
+		       al_mac[3], al_mac[4], al_mac[5]);
+	voff += 128U;
+
+	vbuf[voff++] = 0x00U; /* str[0]: "" */
+	vbuf[voff++] = (uint8_t)mlen;
+	memcpy(vbuf + voff, mdl, mlen);
+	voff += mlen;
+	vbuf[voff++] = 3U; /* str[2]: "ZTE" */
+	memcpy(vbuf + voff, "ZTE", 3U);
+	voff += 3U;
+	vbuf[voff++] = (uint8_t)slen;
+	memcpy(vbuf + voff, msign, slen);
+	voff += slen;
+	vbuf[voff++] = 0x00U; /* str[4]: "" */
+	put_be32(vbuf + voff, 0x00000080U);
+	voff += 4U;
+	memset(vbuf + voff, 0, 9U); /* stock reserved tail */
+	voff += 9U;
+	while (voff - sub40_start < 165U)
+		vbuf[voff++] = 0x00U;
+
+	put_be16(vbuf + sub40_hdr + 1U, (uint16_t)(voff - sub40_start));
+
+	/* Sub-TLV 0x41 (DeviceVersion): stock BE3600 reports 03 02 01. */
+	vbuf[voff++] = 0x41U;
+	put_be16(vbuf + voff, 3U);
+	voff += 2U;
+	vbuf[voff++] = 0x03U;
+	vbuf[voff++] = 0x02U;
+	vbuf[voff++] = 0x01U;
+	return voff;
+}
+
+zmesh_err_t zmesh_1905_put_zte_dev_iden_ext(struct zmesh_cmdu_writer *w,
+					    const uint8_t al_mac[6],
+					    const char *model,
+					    const char *market_sign)
+{
+	uint8_t vbuf[256];
+	size_t vlen;
+
+	if (!w || !al_mac)
+		return ZMESH_ERR_INVAL;
+	vlen = build_zte_dev_iden_ext_val(vbuf, al_mac, model, market_sign);
+	return zmesh_cmdu_put_tlv(w, ZMESH_TLV_VENDOR_SPECIFIC, vbuf, (uint16_t)vlen);
+}
+
+zmesh_err_t zmesh_1905_append_zte_dev_iden_ext_tlv(uint8_t *tlv_buf, size_t cap,
+						   size_t *tlv_len_io,
+						   const uint8_t al_mac[6],
+						   const char *model,
+						   const char *market_sign)
+{
+	uint8_t vbuf[256];
+	size_t vlen, cur, insert_at;
+
+	if (!tlv_buf || !tlv_len_io || !al_mac)
+		return ZMESH_ERR_INVAL;
+	vlen = build_zte_dev_iden_ext_val(vbuf, al_mac, model, market_sign);
+	cur = *tlv_len_io;
+	if (cur + 3U + vlen > cap)
+		return ZMESH_ERR_NOSPC;
+	insert_at = find_zmesh_ext_vendor_tlv(tlv_buf, 0U, cur);
+	memmove(tlv_buf + insert_at + 3U + vlen, tlv_buf + insert_at,
+		cur - insert_at);
+	tlv_buf[insert_at] = ZMESH_TLV_VENDOR_SPECIFIC;
+	put_be16(tlv_buf + insert_at + 1U, (uint16_t)vlen);
+	memcpy(tlv_buf + insert_at + 3U, vbuf, vlen);
+	*tlv_len_io = cur + 3U + vlen;
+	return ZMESH_OK;
+}
+

@@ -11,163 +11,14 @@
 
 #include "zmesh_ir.h"
 #include "zmesh_crypto.h"
+#include "zmesh_wire_defs.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* IEEE 1905.1a CMDU header (8 bytes) */
-#define ZMESH_1905_HDR_LEN              8U
-#define ZMESH_1905_FLAG_LAST_FRAG       0x80U
-#define ZMESH_1905_FLAG_RELAY           0x40U
-
-/* IEEE 1905.1 / EasyMesh R2 Message Types */
-#define ZMESH_CMDU_TOPO_DISCOVERY       0x0000U
-#define ZMESH_CMDU_TOPO_NOTIFICATION    0x0001U
-#define ZMESH_CMDU_TOPO_QUERY           0x0002U
-#define ZMESH_CMDU_TOPO_RESPONSE        0x0003U
-#define ZMESH_CMDU_VENDOR_SPECIFIC      0x0004U
-#define ZMESH_CMDU_LINK_METRIC_QUERY    0x0005U
-#define ZMESH_CMDU_LINK_METRIC_RESP     0x0006U
-#define ZMESH_CMDU_AP_AUTOCFG_SEARCH    0x0007U
-#define ZMESH_CMDU_AP_AUTOCFG_RESP      0x0008U
-#define ZMESH_CMDU_AP_AUTOCFG_WSC       0x0009U
-#define ZMESH_CMDU_AP_AUTOCFG_RENEW     0x000AU
-#define ZMESH_CMDU_1905_ACK             0x8000U
-#define ZMESH_CMDU_AP_CAP_QUERY         0x8001U
-#define ZMESH_CMDU_AP_CAP_REPORT        0x8002U
-#define ZMESH_CMDU_MAP_POLICY_CFG_REQ   0x8003U
-#define ZMESH_CMDU_CHANNEL_SEL_REQ      0x8006U
-#define ZMESH_CMDU_CHANNEL_SEL_RESP     0x8007U
-#define ZMESH_CMDU_AP_METRICS_QUERY     0x800BU
-#define ZMESH_CMDU_AP_METRICS_RESP      0x800CU
-#define ZMESH_CMDU_ASSOC_STA_METRICS_Q  0x800DU
-#define ZMESH_CMDU_ASSOC_STA_METRICS_R  0x800EU
-#define ZMESH_CMDU_CLIENT_STEER_REQ     0x8014U
-#define ZMESH_CMDU_CLIENT_STEER_BTM     0x8015U
-#define ZMESH_CMDU_CLIENT_ASSOC_CTRL    0x8016U
-#define ZMESH_CMDU_HIGHER_LAYER_DATA    0x8018U
-
-/* IEEE 1905.1 / Multi-AP TLV Types */
-#define ZMESH_TLV_EOM                   0x00U
-#define ZMESH_TLV_AL_MAC                0x01U
-#define ZMESH_TLV_MAC_ADDR              0x02U
-#define ZMESH_TLV_DEVICE_INFO           0x03U
-#define ZMESH_TLV_DEVICE_BRIDGING_CAP   0x04U
-#define ZMESH_TLV_1905_NEIGHBOR         0x07U
-#define ZMESH_TLV_LINK_METRIC_QUERY     0x08U
-#define ZMESH_TLV_TX_LINK_METRIC        0x09U
-#define ZMESH_TLV_RX_LINK_METRIC        0x0AU
-#define ZMESH_TLV_VENDOR_SPECIFIC       0x0BU
-#define ZMESH_TLV_LINK_METRIC_RESULT    0x0CU
-#define ZMESH_TLV_SEARCHED_ROLE         0x0DU
-#define ZMESH_TLV_AUTOCFG_FREQ_BAND     0x0EU
-#define ZMESH_TLV_SUPPORTED_ROLE        0x0FU
-#define ZMESH_TLV_SUPPORTED_FREQ_BAND   0x10U
-#define ZMESH_TLV_WSC                   0x11U
-#define ZMESH_TLV_SUPPORTED_SERVICE     0x80U
-#define ZMESH_TLV_SEARCHED_SERVICE      0x81U
-#define ZMESH_TLV_AP_RADIO_ID           0x82U
-#define ZMESH_TLV_AP_OPER_BSS           0x83U
-#define ZMESH_TLV_ASSOC_CLIENTS         0x84U
-#define ZMESH_TLV_AP_RADIO_BASIC_CAPS   0x85U
-#define ZMESH_TLV_METRIC_RPT_POLICY     0x8AU
-#define ZMESH_TLV_CHANNEL_PREFERENCE    0x8BU
-#define ZMESH_TLV_TRANSMIT_POWER_LIMIT  0x8DU
-#define ZMESH_TLV_CHANNEL_SEL_RESP      0x8EU
-#define ZMESH_TLV_CLIENT_ASSOC_EVENT    0x92U
-#define ZMESH_TLV_AP_METRIC_QUERY       0x93U
-#define ZMESH_TLV_AP_METRICS            0x94U
-#define ZMESH_TLV_STA_MAC_ADDR          0x95U
-#define ZMESH_TLV_ASSOC_STA_LINK_METRIC 0x96U
-#define ZMESH_TLV_STEERING_REQ          0x9BU
-#define ZMESH_TLV_CLIENT_ASSOC_CTRL     0x9DU
-#define ZMESH_TLV_STEERING_BTM_RPT      0x9EU
-#define ZMESH_TLV_AP_CAP                0xA1U
-#define ZMESH_TLV_ASSOC_STA_TRAFFIC_STATS 0xA2U
-#define ZMESH_TLV_MULTIAP_PROFILE       0xB3U
-#define ZMESH_TLV_EXT_ASSOC_STA_METRIC  0xC8U
-
 /* Sentinel for invalid / unavailable RSSI or RCPI (FG-ZRM-13, M3-R1) */
 #define ZMESH_RSSI_INVALID              ((int8_t)-127)
-
-/* IEEE 1905.1 Roles & Services */
-#define ZMESH_1905_ROLE_REGISTRAR       0x00U
-#define ZMESH_1905_BAND_24G             0x00U
-#define ZMESH_1905_BAND_5G              0x01U
-#define ZMESH_1905_BAND_6G              0x04U
-#define ZMESH_MAP_SVC_CONTROLLER        0x00U
-#define ZMESH_MAP_SVC_AGENT             0x01U
-#define ZMESH_MAP_PROFILE_R2            0x02U
-
-/* ZMesh-Ext v1 (IEEE 802 LAA OUI 02:5A:4D) */
-#define ZMESH_EXT_OUI_0                 0x02U
-#define ZMESH_EXT_OUI_1                 0x5AU
-#define ZMESH_EXT_OUI_2                 0x4DU
-#define ZMESH_EXT_MAGIC                 0x5AU
-#define ZMESH_EXT_VERSION               0x01U
-#define ZMESH_EXT_HDR_LEN               7U  /* OUI(3) + Magic(1) + Ver(1) + SubType(1) + Flags(1) */
-
-#define ZMESH_EXT_FLAG_ACK_REQ          0x01U
-#define ZMESH_EXT_FLAG_SIGNED           0x02U
-#define ZMESH_EXT_FLAG_UDP_ENCAP        0x04U
-
-/* FG-ZRM-39: 0x08 is ZMESH_EXT_SUB_SERIAL; roaming subtypes start at 0x09 */
-typedef enum {
-	ZMESH_EXT_SUB_CAPS          = 0x01,
-	ZMESH_EXT_SUB_INTENT_DELTA  = 0x02,
-	ZMESH_EXT_SUB_2PC_CTRL      = 0x03,
-	ZMESH_EXT_SUB_ROAM_STEER    = 0x04,
-	ZMESH_EXT_SUB_TELEMETRY     = 0x05,
-	ZMESH_EXT_SUB_AUTH_MAC      = 0x06,
-	ZMESH_EXT_SUB_PORT_STATE    = 0x07,
-	ZMESH_EXT_SUB_SERIAL        = 0x08,
-	ZMESH_EXT_SUB_ROAM_FLUSH    = 0x09,
-	ZMESH_EXT_SUB_NEIGHBOR_LIST = 0x0A,
-	ZMESH_EXT_SUB_FT_CONFIG     = 0x0B,
-	ZMESH_EXT_SUB_RADIO_CFG     = 0x0C,
-	ZMESH_EXT_SUB_WSC_REJECT    = 0x0D,
-	ZMESH_EXT_SUB_LED_CTRL      = 0x0E,
-	ZMESH_EXT_SUB_NODE_REBOOT   = 0x0F,
-	ZMESH_EXT_SUB_FW_UPGRADE    = 0x10,
-	ZMESH_EXT_SUB_FW_STATUS     = 0x11,
-	ZMESH_EXT_SUB_BEACON_REQ    = 0x12,
-	ZMESH_EXT_SUB_BEACON_REP    = 0x13
-} zmesh_ext_subtype_t;
-
-#define ZMESH_EXT_CAP_EASYMESH_R2       (1U << 0)
-#define ZMESH_EXT_CAP_WSC_M1M2          (1U << 1)
-#define ZMESH_EXT_CAP_IR_DELTA          (1U << 2)
-#define ZMESH_EXT_CAP_2PC_ROLLBACK      (1U << 3)
-#define ZMESH_EXT_CAP_ROAM_STEER        (1U << 4)
-#define ZMESH_EXT_CAP_MULTI_SSID_VLAN   (1U << 5)
-#define ZMESH_EXT_CAP_UDP_FALLBACK      (1U << 6)
-#define ZMESH_EXT_CAP_CONTROLLER_READY  (1U << 7)
-/* Agent takes one WSC TLV per band in an M2 (RF Bands of the TLV) */
-#define ZMESH_EXT_CAP_WSC_PER_BAND      (1U << 8)
-#define ZMESH_EXT_CAP_LED               (1U << 9)
-#define ZMESH_EXT_CAP_LOCATE            (1U << 10)
-#define ZMESH_EXT_CAP_REBOOT            (1U << 11)
-#define ZMESH_EXT_CAP_FW_UPGRADE        (1U << 12)
-#define ZMESH_EXT_CAP_LED_STATE_VALID   (1U << 13)
-#define ZMESH_EXT_CAP_LED_STATE_ON      (1U << 14)
-#define ZMESH_EXT_CAP_BEACON_REPORT     (1U << 15)
-
-typedef enum {
-	ZMESH_2PC_PREPARE  = 1,
-	ZMESH_2PC_ACK      = 2,
-	ZMESH_2PC_COMMIT   = 3,
-	ZMESH_2PC_ROLLBACK = 4,
-	ZMESH_2PC_NACK     = 5
-} zmesh_2pc_phase_t;
-
-typedef enum {
-	ZMESH_PROTO_MODE_EASYMESH_STD = 0,
-	ZMESH_PROTO_MODE_ZMESH_EXT    = 1
-} zmesh_proto_mode_t;
-
-/* UDP Fallback encapsulation header ("ZM19" + ver + flags + len + al_mac = 14 bytes) */
-#define ZMESH_UDP_ENCAP_HDR_LEN         14U
 
 extern const uint8_t ZMESH_1905_MCAST_MAC[6];
 extern const uint8_t ZMESH_EXT_OUI[3];
@@ -233,11 +84,68 @@ struct zmesh_btm_report_ev {
 };
 
 /*
+ * Wireless backhaul settings of the controller, a vendor extension (OUI
+ * 02:5A:4D) in the Encrypted Settings of an M2: mode, channel, ID length, ID,
+ * key.
+ */
+#define ZMESH_BH_MODE_WIRED    0U
+#define ZMESH_BH_MODE_AUTO     1U	/* wireless while there is no wired path */
+#define ZMESH_BH_MODE_WIRELESS 2U
+
+struct zmesh_wsc_backhaul {
+	bool    present;
+	uint8_t mode;
+	uint8_t channel;
+	char    mesh_id[33];
+	char    key[64];
+};
+
+/* No radar channels: a backhaul must not wait for a CAC or leave on a radar */
+static inline bool zmesh_bh_channel_ok(uint8_t ch)
+{
+	return (ch >= 36U && ch <= 48U && ch % 4U == 0U) ||
+	       (ch >= 149U && ch <= 165U && ch % 4U == 1U);
+}
+
+/*
+ * Radio settings the controller manages on an agent, a vendor extension (OUI
+ * 02:5A:4D) in the Encrypted Settings of an M2 (ZMESH_EXT_CAP_RADIO_CFG).
+ * Always the complete state: what is not in it is not managed.
+ */
+#define ZMESH_WSC_POLICY_11K   (1U << 0)
+#define ZMESH_WSC_POLICY_11V   (1U << 1)
+#define ZMESH_WSC_POLICY_11R   (1U << 2)
+#define ZMESH_WSC_POLICY_VALID (1U << 7)
+
+struct zmesh_wsc_radio_cfg {
+	bool                      present;
+	uint8_t                   policy;
+	uint16_t                  mdid;
+	uint8_t                   count;
+	struct zmesh_radio_cfg_ir r[ZMESH_MAX_RADIO_CFG];
+};
+
+/*
+ * MAC list in an M2 (ZMESH_EXT_CAP_ACL), at most as many as the page takes.
+ * Not present: keep what is there. An empty one: no list any more.
+ */
+#define ZMESH_WSC_MAX_ACL      32U
+#define ZMESH_WSC_ACL_OFF      0U
+#define ZMESH_WSC_ACL_ALLOW    1U
+#define ZMESH_WSC_ACL_DENY     2U
+
+struct zmesh_wsc_acl {
+	bool    present;
+	uint8_t policy;
+	uint8_t count;
+	uint8_t macs[ZMESH_WSC_MAX_ACL][6];
+};
+
+/*
  * Caller-owned WSC M1-M2 session state (keeps function stack frames < 700 B
  * to satisfy -Wframe-larger-than=1536 on embedded musl targets).
  */
-/* Vendor WSC M2 overrides filled by a protocol module's prepare_m2 hook.
- * Empty/zero fields keep the generic ZWRT defaults. */
+/* Vendor WSC M2 overrides filled by a protocol module's prepare_m2 hook */
 struct zmesh_wsc_m2_override {
 	bool     active;
 	char     manufacturer[32];
@@ -250,7 +158,7 @@ struct zmesh_wsc_m2_override {
 	char     model_number[24];
 	char     serial_number[40];
 	char     device_name[32];
-	bool     outer_map_ext; /* emit WFA Multi-AP ext (id=6) in outer WSC attr */
+	bool     outer_map_ext;
 };
 
 struct zmesh_wsc_session {
@@ -265,16 +173,36 @@ struct zmesh_wsc_session {
 	uint8_t wrap_key[16];
 	uint8_t m1_raw[768];
 	size_t  m1_len;
-	uint8_t scratch[768];
+	uint8_t scratch[1152];
 	uint16_t peer_auth_flags;
 	uint16_t peer_encr_flags;
 	uint8_t peer_rf_bands;
 	char    peer_vendor[32];
 	char    peer_model[48];
 	char    peer_serial[32];
-	bool    active;
+	struct zmesh_wsc_backhaul bh; /* M2: to send once, or received */
+	struct zmesh_wsc_radio_cfg rcfg; /* M2: to send once, or received */
+	struct zmesh_wsc_acl acl; /* the same for the MAC list */
 	struct zmesh_wsc_m2_override m2_ov;
+	bool    active;
 };
+
+/* "HE80" -> ZMESH_GEN_HE, 80; false for "", "auto" and anything else */
+bool        zmesh_htmode_parse(const char *htmode, uint8_t *gen, uint16_t *width);
+/* The reverse; "" when the generation or the width is not known */
+void        zmesh_htmode_format(char out[12], uint8_t gen, uint16_t width);
+
+/* Has a radio with these channels (zmesh_chan_bit()) a block of @width MHz with primary @ch? */
+bool        zmesh_chan_width_ok(uint64_t chans, uint8_t band, uint8_t ch, uint16_t width);
+
+/*
+ * Can the radio run this channel (0 = auto) and mode ("" = not known)? set:
+ * which of the two are new (ZMESH_SET_CHANNEL, ZMESH_SET_HTMODE). ZMESH_OK,
+ * ZMESH_ERR_CHANNEL, ZMESH_ERR_MODE, or ZMESH_ERR_NOT_READY when the radio
+ * has not reported its channels or modes.
+ */
+zmesh_err_t zmesh_radio_cfg_check(const struct zmesh_radio_ir *r, uint8_t set, uint8_t ch,
+				  const char *htmode);
 
 /* Core CMDU encode/decode */
 void        zmesh_cmdu_init(struct zmesh_cmdu_writer *w, uint8_t *buf, size_t cap,
@@ -298,20 +226,6 @@ zmesh_err_t zmesh_1905_build_discovery(uint8_t *buf, size_t cap, size_t *out_len
 				       uint16_t mid, const uint8_t al_mac[6],
 				       const uint8_t if_mac[6],
 				       const struct zmesh_ext_caps_msg *opt_ext);
-zmesh_err_t zmesh_1905_put_zte_dev_iden_ext(struct zmesh_cmdu_writer *w,
-					    const uint8_t al_mac[6],
-					    const char *model,
-					    const char *market_sign);
-zmesh_err_t zmesh_1905_append_zte_dev_iden_ext(uint8_t *cmdu_buf, size_t cap,
-					       size_t *len_io,
-					       const uint8_t al_mac[6],
-					       const char *model,
-					       const char *market_sign);
-zmesh_err_t zmesh_1905_append_zte_dev_iden_ext_tlv(uint8_t *tlv_buf, size_t cap,
-						   size_t *tlv_len_io,
-						   const uint8_t al_mac[6],
-						   const char *model,
-						   const char *market_sign);
 zmesh_err_t zmesh_1905_build_topo_resp(uint8_t *buf, size_t cap, size_t *out_len,
 				       uint16_t mid, const uint8_t al_mac[6],
 				       uint8_t map_service,
@@ -321,22 +235,26 @@ zmesh_err_t zmesh_1905_build_autocfg_search(uint8_t *buf, size_t cap, size_t *ou
 					    uint8_t band,
 					    const struct zmesh_ext_caps_msg *opt_ext);
 zmesh_err_t zmesh_1905_build_autocfg_resp(uint8_t *buf, size_t cap, size_t *out_len,
-					  uint16_t mid, const uint8_t al_mac[6], uint8_t band,
+					  uint16_t mid, uint8_t band,
 					  const struct zmesh_ext_caps_msg *opt_ext);
 zmesh_err_t zmesh_1905_build_autocfg_renew(uint8_t *buf, size_t cap, size_t *out_len,
 					   uint16_t mid, const uint8_t al_mac[6],
 					   uint8_t band);
 zmesh_err_t zmesh_1905_build_client_steer(uint8_t *buf, size_t cap, size_t *out_len,
 					  uint16_t mid, const struct zmesh_roam_req_ir *req);
+zmesh_err_t zmesh_1905_build_topo_notification(uint8_t *buf, size_t cap, size_t *out_len,
+					       uint16_t mid, const uint8_t al_mac[6]);
 zmesh_err_t zmesh_1905_build_topo_notif_assoc(uint8_t *buf, size_t cap, size_t *out_len,
 					      uint16_t mid, const uint8_t al_mac[6],
 					      const uint8_t sta_mac[6],
 					      const uint8_t bssid[6], bool joined);
-zmesh_err_t zmesh_1905_build_topo_notification(uint8_t *buf, size_t cap, size_t *out_len,
-					       uint16_t mid, const uint8_t al_mac[6]);
 zmesh_err_t zmesh_1905_parse_client_assoc_event(const struct zmesh_tlv_index *tlvs,
 						const uint8_t fallback_al[6],
 						struct zmesh_client_assoc_ev *out);
+
+/* AP Metrics TLV 0x94 into the radio of @node with its BSSID; false when it has none */
+bool        zmesh_1905_apply_ap_metrics(const uint8_t *val, size_t len,
+					struct zmesh_node_ir *node);
 
 /* WSC 2.0 M1-M2 Enrollee & Registrar (omitted when -DZMESH_NO_WSC is set) */
 #ifndef ZMESH_NO_WSC
@@ -393,30 +311,13 @@ zmesh_err_t zmesh_ext_put_roam(struct zmesh_cmdu_writer *w,
 			       const struct zmesh_roam_req_ir *req, uint8_t flags);
 zmesh_err_t zmesh_ext_put_telemetry(struct zmesh_cmdu_writer *w,
 				    const struct zmesh_ext_telemetry_msg *tel, uint8_t flags);
-zmesh_err_t zmesh_ext_put_led_ctrl(struct zmesh_cmdu_writer *w, uint8_t mode,
-				   uint16_t seconds, uint8_t flags);
-zmesh_err_t zmesh_ext_put_node_reboot(struct zmesh_cmdu_writer *w, uint8_t delay_sec,
-				      uint8_t flags);
-zmesh_err_t zmesh_ext_put_fw_upgrade(struct zmesh_cmdu_writer *w, uint8_t keep_cfg,
-				     uint32_t size, const uint8_t sha256[32],
-				     const char *url, uint8_t flags);
-zmesh_err_t zmesh_ext_put_fw_status(struct zmesh_cmdu_writer *w, uint8_t stage,
-				    uint8_t err_code, const char *msg, uint8_t flags);
-bool zmesh_ext_parse_led_ctrl(const uint8_t *payload, size_t len,
-			      uint8_t *mode_out, uint16_t *seconds_out);
-bool zmesh_ext_parse_node_reboot(const uint8_t *payload, size_t len,
-				 uint8_t *delay_out);
-zmesh_err_t zmesh_ext_parse_fw_upgrade(const uint8_t *payload, size_t len,
-				       uint8_t *keep_out, uint32_t *size_out,
-				       uint8_t sha_out[32], char *url_out, size_t url_cap);
-bool zmesh_ext_parse_fw_status(const uint8_t *payload, size_t len,
-			       uint8_t *stage_out, uint8_t *err_out,
-			       char *msg_out, size_t msg_cap);
-void zmesh_read_os_version(char *out, size_t out_sz);
-/* M1 admission rejection notice: payload = [reason (1=pairing_closed, 2=no_profile)][wps_gate] */
-zmesh_err_t zmesh_ext_put_wsc_reject(struct zmesh_cmdu_writer *w,
-				     uint8_t reason, uint8_t wps_gate, uint8_t flags);
 
+/*
+ * ZMESH_EXT_SUB_RADIO_STATE: every radio of the node as it sees it. Radios in
+ * @node are matched by RUID, then BSSID; those not in the message are removed.
+ */
+zmesh_err_t zmesh_ext_parse_radio_state(const uint8_t *payload, size_t len,
+					struct zmesh_node_ir *node);
 const uint8_t *zmesh_ext_find_sub(const struct zmesh_tlv_index *tlvs,
 				  zmesh_ext_subtype_t sub,
 				  uint8_t *flags_out, size_t *payload_len_out);
@@ -444,6 +345,7 @@ zmesh_err_t zmesh_ext_parse_roam_flush(const uint8_t *payload, size_t len,
 
 /* M2: IEEE 802.11k Neighbor Report & Annex E Global Operating Class (FG-ZRM-08, 09, 10) */
 bool    zmesh_is_verified_unicast_bssid(const uint8_t mac[6]);
+bool    zmesh_is_valid_primary_channel(uint8_t band, uint8_t ch);
 uint8_t zmesh_calc_global_opclass(uint8_t band, uint8_t ch, uint16_t bw_mhz);
 size_t  zmesh_build_11k_nr_body(const uint8_t bssid[6], uint8_t band, uint8_t ch,
 				uint16_t bw_mhz, bool is_he, bool is_11r,
@@ -467,25 +369,7 @@ zmesh_err_t zmesh_1905_build_ctrl_topo_resp_tlvs(uint8_t *tlv_buf, size_t tlv_ca
 						 size_t local_radio_count,
 						 const struct zmesh_client_ir *local_clients,
 						 size_t local_client_count,
-						 const struct zmesh_node_ir *known_nodes,
-						 size_t known_node_count,
-						 const uint8_t peer_al[6],
 						 const struct zmesh_ext_caps_msg *opt_ext);
-
-/* Generic EasyMesh channel selection (0x8006/0x8007, TLV 0x8B/0x8D/0x8E):
- * emits one target channel preference (pref 15) and optional TxPower Limit.
- * Vendor-specific preference tables live in the vendor protocol module.
- * txpower_dbm: 0 = omit, >0 = dBm limit, -1 = driver default (127). */
-zmesh_err_t zmesh_1905_build_channel_sel_req(uint8_t *buf, size_t cap, size_t *out_len,
-					     uint16_t mid,
-					     const uint8_t src_al[6],
-					     const uint8_t dst_al[6],
-					     const uint8_t radio_id[6],
-					     uint8_t band, uint8_t channel,
-					     uint16_t bw_mhz,
-					     int8_t txpower_dbm);
-int zmesh_1905_parse_channel_sel_resp(const struct zmesh_tlv_index *tlvs,
-				      uint8_t *radio_id_out, uint8_t *code_out);
 
 /* M3: 7-Platform RSSI/RCPI Sanitization & Multi-AP 0x8003/0x800B/0x800D/0xC8 Telemetry */
 int8_t      zmesh_rcpi_to_dbm(uint8_t rcpi);
@@ -531,6 +415,11 @@ zmesh_err_t zmesh_ext_verify_cmdu(const uint8_t *cmdu_buf, size_t cmdu_len,
 /* IEEE 1905.1 Topology Query builder & standard Topology Response TLV extractor */
 zmesh_err_t zmesh_1905_build_topo_query(uint8_t *buf, size_t cap, size_t *out_len,
 					uint16_t mid);
+zmesh_err_t zmesh_1905_append_zte_dev_iden_ext(uint8_t *cmdu_buf, size_t cap,
+					       size_t *len_inout,
+					       const uint8_t al_mac[6],
+					       const char *model,
+					       const char *market_sign);
 void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 				  struct zmesh_node_ir *node);
 
@@ -595,27 +484,161 @@ zmesh_err_t zmesh_ext_put_ft_config(struct zmesh_cmdu_writer *w,
 zmesh_err_t zmesh_ext_parse_ft_config(const uint8_t *payload, size_t len,
 				      struct zmesh_ext_ft_config_msg *out);
 
-/* ZMesh-Ext SubType 0x0C: per-band radio channel/htmode config (controller -> agent) */
-#define ZMESH_EXT_RCFG_HAS_CHANNEL 0x01U /* bit0: channel field is present */
-#define ZMESH_EXT_RCFG_HAS_HTMODE  0x02U /* bit1: htmode field is present */
-#define ZMESH_EXT_RCFG_HAS_POWER   0x04U /* bit2: power_dbm byte is present (appended after htmode) */
-#define ZMESH_EXT_RCFG_HAS_DISABLED 0x10U /* bit4: radio disabled flag is present (appended last) */
-
-struct zmesh_ext_radio_cfg_msg {
-	uint8_t  band_bit;    /* 0=2.4G, 1=5G, 2=6G */
-	uint8_t  mask;        /* ZMESH_EXT_RCFG_HAS_* bits */
-	uint8_t  channel;     /* 0=auto -> agent removes the channel option */
-	uint8_t  htmode_len;  /* 0..15; 0 with HAS_HTMODE, or "auto" -> remove */
-	char     htmode[16];
-	uint8_t  power_dbm;   /* valid when mask & HAS_POWER: 1..30 dBm, 0=remove option (auto) */
-	uint8_t  disabled;    /* valid when mask & HAS_DISABLED: 1=radio off, 0=radio on */
-};
-
+/* OS v1.1 published ZMesh-Ext SubTypes 0x0C..0x13 & helpers */
 zmesh_err_t zmesh_ext_put_radio_cfg(struct zmesh_cmdu_writer *w,
 				    const struct zmesh_ext_radio_cfg_msg *msg,
 				    uint8_t flags);
 zmesh_err_t zmesh_ext_parse_radio_cfg(const uint8_t *payload, size_t len,
 				      struct zmesh_ext_radio_cfg_msg *out);
+zmesh_err_t zmesh_ext_put_wsc_reject(struct zmesh_cmdu_writer *w,
+				     uint8_t reason, uint8_t wps_gate, uint8_t flags);
+zmesh_err_t zmesh_ext_put_led_ctrl(struct zmesh_cmdu_writer *w, uint8_t mode,
+				   uint16_t seconds, uint8_t flags);
+bool        zmesh_ext_parse_led_ctrl(const uint8_t *payload, size_t len,
+				     uint8_t *mode_out, uint16_t *seconds_out);
+zmesh_err_t zmesh_ext_put_node_reboot(struct zmesh_cmdu_writer *w, uint8_t delay_sec,
+				      uint8_t flags);
+bool        zmesh_ext_parse_node_reboot(const uint8_t *payload, size_t len,
+					uint8_t *delay_out);
+zmesh_err_t zmesh_ext_put_fw_upgrade(struct zmesh_cmdu_writer *w, uint8_t keep_cfg,
+				     uint32_t size, const uint8_t sha256[32],
+				     const char *url, uint8_t flags);
+zmesh_err_t zmesh_ext_parse_fw_upgrade(const uint8_t *payload, size_t len,
+				       uint8_t *keep_out, uint32_t *size_out,
+				       uint8_t sha_out[32], char *url_out, size_t url_cap);
+zmesh_err_t zmesh_ext_put_fw_status(struct zmesh_cmdu_writer *w, uint8_t stage,
+				    uint8_t err_code, const char *msg, uint8_t flags);
+bool        zmesh_ext_parse_fw_status(const uint8_t *payload, size_t len,
+				      uint8_t *stage_out, uint8_t *err_out,
+				      char *msg_out, size_t msg_cap);
+void        zmesh_read_os_version(char *out, size_t out_sz);
+
+/* 802.11k Beacon Report request/response over ZMesh-Ext v1 (SubType 0x12 / 0x13) */
+#define ZMESH_BEACON_REP_MAX_ITEMS 8U
+
+struct zmesh_beacon_req_ir {
+	uint8_t sta_mac[6];
+	uint8_t src_bssid[6];
+	uint8_t op_class;
+	uint8_t channel;
+	char    ssid[33];
+};
+
+struct zmesh_beacon_rep_item {
+	uint8_t bssid[6];
+	int8_t  rssi_dbm;
+	uint8_t channel;
+};
+
+struct zmesh_beacon_rep_ir {
+	uint8_t                      sta_mac[6];
+	uint8_t                      count;
+	struct zmesh_beacon_rep_item items[ZMESH_BEACON_REP_MAX_ITEMS];
+};
+
+zmesh_err_t zmesh_ext_put_beacon_req(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_beacon_req_ir *req,
+				     uint8_t flags);
+zmesh_err_t zmesh_ext_parse_beacon_req(const uint8_t *payload, size_t len,
+				       struct zmesh_beacon_req_ir *out);
+zmesh_err_t zmesh_ext_put_beacon_rep(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_beacon_rep_ir *rep,
+				     uint8_t flags);
+zmesh_err_t zmesh_ext_parse_beacon_rep(const uint8_t *payload, size_t len,
+				       struct zmesh_beacon_rep_ir *out);
+size_t      zmesh_build_11k_beacon_req_hex(uint8_t op_class, uint8_t channel,
+					   const char *ssid,
+					   char *hex_out, size_t hex_cap);
+bool        zmesh_parse_11k_beacon_resp_line(const char *line,
+					     uint8_t sta_mac_out[6],
+					     uint8_t bssid_out[6],
+					     int8_t *rssi_dbm_out,
+					     uint8_t *channel_out);
+bool        zmesh_parse_wifitool_bcnrpt_line(const char *line,
+					     uint8_t bssid_out[6],
+					     int8_t *rssi_dbm_out,
+					     uint8_t *channel_out);
+
+/* EasyMesh 0x8006/0x8007 generic Channel Selection & ZTE DevIdenExt helpers */
+zmesh_err_t zmesh_1905_put_zte_dev_iden_ext(struct zmesh_cmdu_writer *w,
+					    const uint8_t al_mac[6],
+					    const char *model,
+					    const char *market_sign);
+zmesh_err_t zmesh_1905_append_zte_dev_iden_ext_tlv(uint8_t *tlv_buf, size_t cap,
+						   size_t *tlv_len_io,
+						   const uint8_t al_mac[6],
+						   const char *model,
+						   const char *market_sign);
+zmesh_err_t zmesh_1905_build_channel_sel_req(uint8_t *buf, size_t cap, size_t *out_len,
+					     uint16_t mid,
+					     const uint8_t src_al[6],
+					     const uint8_t dst_al[6],
+					     const uint8_t radio_id[6],
+					     uint8_t band, uint8_t channel,
+					     uint16_t bw_mhz,
+					     int8_t txpower_dbm);
+int         zmesh_1905_parse_channel_sel_resp(const struct zmesh_tlv_index *tlvs,
+					      uint8_t *radio_id_out, uint8_t *code_out);
+
+/* v2.0 takeover & v3.1 Enterprise AC SubTypes 0x14..0x1F & EasyMesh R2 TLV 0xB5/0xB6 Codecs */
+zmesh_err_t zmesh_ext_put_radio_ctrl(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_ext_radio_ctrl_msg *msg,
+				     uint8_t flags);
+zmesh_err_t zmesh_ext_parse_radio_ctrl(const uint8_t *payload, size_t len,
+				       struct zmesh_ext_radio_ctrl_msg *out);
+zmesh_err_t zmesh_ext_put_bsta_cfg(struct zmesh_cmdu_writer *w,
+				   const struct zmesh_ext_bsta_cfg_msg *msg,
+				   uint8_t flags);
+zmesh_err_t zmesh_ext_parse_bsta_cfg(const uint8_t *payload, size_t len,
+				     struct zmesh_ext_bsta_cfg_msg *out);
+zmesh_err_t zmesh_ext_put_led_ctrl_v2(struct zmesh_cmdu_writer *w,
+				      const struct zmesh_ext_led_ctrl_msg *msg,
+				      uint8_t flags);
+zmesh_err_t zmesh_ext_parse_led_ctrl_v2(const uint8_t *payload, size_t len,
+					struct zmesh_ext_led_ctrl_msg *out);
+zmesh_err_t zmesh_ext_put_node_ctrl(struct zmesh_cmdu_writer *w,
+				    const struct zmesh_ext_node_ctrl_msg *msg,
+				    uint8_t flags);
+zmesh_err_t zmesh_ext_parse_node_ctrl(const uint8_t *payload, size_t len,
+				      struct zmesh_ext_node_ctrl_msg *out);
+zmesh_err_t zmesh_ext_put_node_telem(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_ext_node_telem_msg *msg,
+				     uint8_t flags);
+zmesh_err_t zmesh_ext_parse_node_telem(const uint8_t *payload, size_t len,
+				       struct zmesh_ext_node_telem_msg *out);
+zmesh_err_t zmesh_ext_put_ac_vap_plan(struct zmesh_cmdu_writer *w,
+				      const struct zmesh_ext_ac_vap_plan_msg *msg,
+				      uint8_t flags);
+zmesh_err_t zmesh_ext_parse_ac_vap_plan(const uint8_t *payload, size_t len,
+					struct zmesh_ext_ac_vap_plan_msg *out);
+zmesh_err_t zmesh_ext_put_ac_port_vlan(struct zmesh_cmdu_writer *w,
+				       const struct zmesh_ext_ac_port_vlan_msg *msg,
+				       uint8_t flags);
+zmesh_err_t zmesh_ext_parse_ac_port_vlan(const uint8_t *payload, size_t len,
+					 struct zmesh_ext_ac_port_vlan_msg *out);
+zmesh_err_t zmesh_ext_put_ac_qos_limit(struct zmesh_cmdu_writer *w,
+				       const struct zmesh_ext_ac_qos_limit_msg *msg,
+				       uint8_t flags);
+zmesh_err_t zmesh_ext_parse_ac_qos_limit(const uint8_t *payload, size_t len,
+					 struct zmesh_ext_ac_qos_limit_msg *out);
+zmesh_err_t zmesh_ext_put_ac_wids_report(struct zmesh_cmdu_writer *w,
+					 const struct zmesh_ext_ac_wids_report_msg *msg,
+					 uint8_t flags);
+zmesh_err_t zmesh_ext_parse_ac_wids_report(const uint8_t *payload, size_t len,
+					   struct zmesh_ext_ac_wids_report_msg *out);
+
+/* FG-AC-05: WFA Multi-AP R2 §17.2.48/49 Mandatory Default 802.1Q (0xB5) + Traffic Sep (0xB6) */
+zmesh_err_t zmesh_1905_append_traffic_sep_tlvs(struct zmesh_cmdu_writer *w,
+					       uint16_t primary_vid,
+					       uint8_t default_pcp,
+					       const struct zmesh_1905_tsep_ssid *ssids,
+					       size_t ssid_count);
+zmesh_err_t zmesh_1905_parse_traffic_sep_tlvs(const struct zmesh_tlv_index *tlvs,
+					      uint16_t *primary_vid_out,
+					      uint8_t *default_pcp_out,
+					      struct zmesh_1905_tsep_ssid *ssids_out,
+					      size_t max_ssids,
+					      size_t *count_out);
 
 #ifdef __cplusplus
 }

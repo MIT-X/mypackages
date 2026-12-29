@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * zmesh_ctl_main.c — Cross-Platform ZMesh CLI (Unix Domain Socket JSON-RPC)
+ * zmesh_ctl_main.c — Cross-Platform ZMesh & Enterprise AC v3.1 CLI
+ *                    (Unix Domain Socket JSON-RPC 2.0)
  */
 #include "zmesh_common.h"
 #include "zmeshd_ipc.h"
@@ -96,6 +97,106 @@ static int send_rpc(const char *sock_path, const char *payload)
 	return 0;
 }
 
+static int dispatch_ac_subcmd(const char *sock, int argc, char **argv, int sub_idx, char *req, size_t req_sz)
+{
+	const char *sub;
+
+	if (sub_idx >= argc)
+		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.ac.overview\"}\n");
+
+	sub = argv[sub_idx];
+	if (strcmp(sub, "overview") == 0 || strcmp(sub, "ac-overview") == 0) {
+		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.ac.overview\"}\n");
+	}
+	if (strcmp(sub, "reconcile") == 0) {
+		bool reload = false, force = false;
+		const char *mac = "";
+		char emac[48];
+		int k;
+
+		for (k = sub_idx + 1; k < argc; ++k) {
+			if (strcmp(argv[k], "--reload") == 0)
+				reload = true;
+			else if (strcmp(argv[k], "--force") == 0)
+				force = true;
+			else if (!mac[0])
+				mac = argv[k];
+		}
+		zmesh_json_escape(emac, sizeof(emac), mac);
+		(void)snprintf(req, req_sz,
+			       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.ac.reconcile\","
+			       "\"params\":{\"reload\":%s,\"force\":%s,\"al_mac\":\"%s\"}}\n",
+			       reload ? "true" : "false", force ? "true" : "false", emac);
+		return send_rpc(sock, req);
+	}
+	if (strcmp(sub, "rrm-plan") == 0) {
+		bool dfs = false, apply = false;
+		int k;
+
+		for (k = sub_idx + 1; k < argc; ++k) {
+			if (strcmp(argv[k], "--dfs") == 0)
+				dfs = true;
+			else if (strcmp(argv[k], "--apply") == 0)
+				apply = true;
+		}
+		(void)snprintf(req, req_sz,
+			       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.ac.rrm_plan\","
+			       "\"params\":{\"allow_dfs\":%s,\"apply\":%s}}\n",
+			       dfs ? "true" : "false", apply ? "true" : "false");
+		return send_rpc(sock, req);
+	}
+	if (strcmp(sub, "poe") == 0 || strcmp(sub, "poe-cycle") == 0) {
+		const char *act = "cycle";
+		const char *target = "";
+		int port = 0;
+		char eact[24], etgt[64];
+
+		if (strcmp(sub, "poe-cycle") == 0) {
+			if (sub_idx + 1 < argc)
+				target = argv[sub_idx + 1];
+			if (sub_idx + 2 < argc)
+				port = atoi(argv[sub_idx + 2]);
+		} else {
+			if (sub_idx + 1 < argc)
+				act = argv[sub_idx + 1];
+			if (sub_idx + 2 < argc)
+				target = argv[sub_idx + 2];
+			if (sub_idx + 3 < argc)
+				port = atoi(argv[sub_idx + 3]);
+		}
+		if (!target[0]) {
+			fprintf(stderr, "Usage: zmesh-ctl poe <status|on|off|cycle> <PSE_OR_AP_MAC|local> [PORT]\n");
+			return 1;
+		}
+		zmesh_json_escape(eact, sizeof(eact), act);
+		zmesh_json_escape(etgt, sizeof(etgt), target);
+		(void)snprintf(req, req_sz,
+			       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.ac.poe_action\","
+			       "\"params\":{\"action\":\"%s\",\"target\":\"%s\",\"port\":%d}}\n",
+			       eact, etgt, port);
+		return send_rpc(sock, req);
+	}
+	if (strcmp(sub, "wids") == 0) {
+		const char *wact = (sub_idx + 1 < argc) ? argv[sub_idx + 1] : "list";
+		if (strcmp(wact, "ack") == 0 && sub_idx + 2 < argc) {
+			const char *arg = argv[sub_idx + 2];
+			char earg[48];
+			if (strcmp(arg, "all") == 0) {
+				return send_rpc(sock,
+					"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.ac.wids_ack\","
+					"\"params\":{\"all\":true}}\n");
+			}
+			zmesh_json_escape(earg, sizeof(earg), arg);
+			(void)snprintf(req, req_sz,
+				       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.ac.wids_ack\","
+				       "\"params\":{\"bssid\":\"%s\"}}\n", earg);
+			return send_rpc(sock, req);
+		}
+		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.ac.wids_list\"}\n");
+	}
+	return -1;
+}
+
 int main(int argc, char **argv)
 {
 	const char *sock = ZMESH_DEFAULT_SOCK_PATH;
@@ -108,46 +209,72 @@ int main(int argc, char **argv)
 	}
 	if (argi >= argc || strcmp(argv[argi], "--help") == 0) {
 		printf("Usage: zmesh-ctl [--sock PATH] "
-		       "<status|dashboard|roam-status|modules|reload-modules|nodes|sync [SSID]|pair [start|stop]|node-action AL_MAC ACTION [EXTRA_JSON]|adopt HOST [--proto PROTO] [--user USER] [--pass PASS] [--port PORT] [--mac AL_MAC] [PROFILE]|roam STA_MAC [DST_BSSID]|--version>\n");
+		       "<status|dashboard|roam-status|modules|reload-modules|nodes|"
+		       "ac-overview|reconcile [--reload] [--force] [AL_MAC]|"
+		       "rrm-plan [--dfs] [--apply]|poe <status|on|off|cycle> <TARGET> [PORT]|"
+		       "wids [list|ack <BSSID|all>]|unbind <AL_MAC>|"
+		       "ac <overview|reconcile|rrm-plan|poe-cycle|poe|wids>|"
+		       "sync [SSID|AL_MAC]|pair [start|stop]|node-action AL_MAC ACTION [EXTRA_JSON]|"
+		       "adopt HOST [--proto PROTO] [--user USER] [--pass PASS] [--port PORT] [--mac AL_MAC] [PROFILE]|"
+		       "roam STA_MAC [DST_BSSID]|mod-call MODULE PARAMS_JSON|--version>\n");
 		return 0;
 	}
 	if (strcmp(argv[argi], "--version") == 0) {
 		printf("zmesh-ctl %s\n", ZMESH_VERSION_STR);
 		return 0;
 	}
-	if (strcmp(argv[argi], "status") == 0) {
+	if (strcmp(argv[argi], "status") == 0)
 		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.status\"}\n");
-	}
-	if (strcmp(argv[argi], "dashboard") == 0) {
+	if (strcmp(argv[argi], "dashboard") == 0)
 		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.dashboard\"}\n");
-	}
-	if (strcmp(argv[argi], "modules") == 0) {
+	if (strcmp(argv[argi], "roam-status") == 0)
+		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.roam.status\"}\n");
+	if (strcmp(argv[argi], "modules") == 0)
 		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.modules.list\"}\n");
-	}
-	if (strcmp(argv[argi], "reload-modules") == 0) {
+	if (strcmp(argv[argi], "reload-modules") == 0)
 		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.modules.reload\"}\n");
-	}
-	if (strcmp(argv[argi], "nodes") == 0) {
+	if (strcmp(argv[argi], "nodes") == 0)
 		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.nodes.list\"}\n");
+
+	if (strcmp(argv[argi], "ac") == 0) {
+		int rc = dispatch_ac_subcmd(sock, argc, argv, argi + 1, req, sizeof(req));
+		if (rc >= 0)
+			return rc;
 	}
+	if (strcmp(argv[argi], "ac-overview") == 0 ||
+	    strcmp(argv[argi], "reconcile") == 0 ||
+	    strcmp(argv[argi], "rrm-plan") == 0 ||
+	    strcmp(argv[argi], "poe") == 0 ||
+	    strcmp(argv[argi], "wids") == 0) {
+		int rc = dispatch_ac_subcmd(sock, argc, argv, argi, req, sizeof(req));
+		if (rc >= 0)
+			return rc;
+	}
+	if (strcmp(argv[argi], "unbind") == 0 && argi + 1 < argc) {
+		char emac[48];
+		zmesh_json_escape(emac, sizeof(emac), argv[argi + 1]);
+		(void)snprintf(req, sizeof(req),
+			       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.node.unbind\","
+			       "\"params\":{\"al_mac\":\"%s\"}}\n", emac);
+		return send_rpc(sock, req);
+	}
+
 	if (strcmp(argv[argi], "sync") == 0) {
-		const char *ssid = (argi + 1 < argc) ? argv[argi + 1] : "";
-		char essid[96];
-		zmesh_json_escape(essid, sizeof(essid), ssid);
+		const char *arg = (argi + 1 < argc) ? argv[argi + 1] : "";
+		uint8_t mac[6];
+		char earg[96];
+
+		zmesh_json_escape(earg, sizeof(earg), arg);
 		(void)snprintf(req, sizeof(req),
 			       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.sync\","
-			       "\"params\":{\"ssid\":\"%s\"}}\n", essid);
+			       "\"params\":{\"%s\":\"%s\"}}\n",
+			       zmesh_parse_mac(arg, mac) ? "al_mac" : "ssid", earg);
 		return send_rpc(sock, req);
 	}
 	if (strcmp(argv[argi], "adopt") == 0 && argi + 1 < argc) {
 		const char *host = argv[argi + 1];
-		const char *prof = "";
-		const char *proto = "";
-		const char *user = "";
-		const char *pass = "";
-		const char *al_mac = "";
-		int port = 0;
-		int k;
+		const char *prof = "", *proto = "", *user = "", *pass = "", *al_mac = "";
+		int port = 0, k;
 		char ehost[256], eprof[96], eproto[64], euser[64], epass[160], emac[48];
 
 		for (k = argi + 2; k < argc; ++k) {
@@ -190,19 +317,16 @@ int main(int argc, char **argv)
 			const char *p = argv[argi + 3];
 			size_t len = strlen(p);
 			while (len > 0U && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
-				p++;
-				len--;
+				p++; len--;
 			}
 			while (len > 0U && (p[len - 1U] == ' ' || p[len - 1U] == '\t' ||
 					    p[len - 1U] == '\r' || p[len - 1U] == '\n')) {
 				len--;
 			}
 			if (len >= 2U && p[0] == '{' && p[len - 1U] == '}') {
-				p++;
-				len -= 2U;
+				p++; len -= 2U;
 				while (len > 0U && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
-					p++;
-					len--;
+					p++; len--;
 				}
 				while (len > 0U && (p[len - 1U] == ' ' || p[len - 1U] == '\t' ||
 						    p[len - 1U] == '\r' || p[len - 1U] == '\n')) {
@@ -223,19 +347,29 @@ int main(int argc, char **argv)
 			       argv[argi + 1], argv[argi + 2]);
 		return send_rpc(sock, req);
 	}
-	if (strcmp(argv[argi], "roam-status") == 0) {
-		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.roam.status\"}\n");
-	}
 	if (strcmp(argv[argi], "roam") == 0 && argi + 1 < argc) {
 		const char *sta = argv[argi + 1];
-		const char *bssid = (argi + 2 < argc) ? argv[argi + 2] : "";
+		const char *dst = (argi + 2 < argc) ? argv[argi + 2] : "";
+		char esta[48], edst[48];
+		zmesh_json_escape(esta, sizeof(esta), sta);
+		zmesh_json_escape(edst, sizeof(edst), dst);
 		(void)snprintf(req, sizeof(req),
 			       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.roam.trigger\","
 			       "\"params\":{\"sta_mac\":\"%s\",\"dst_bssid\":\"%s\"}}\n",
-			       sta, bssid);
+			       esta, edst);
+		return send_rpc(sock, req);
+	}
+	if (strcmp(argv[argi], "mod-call") == 0 && argi + 1 < argc) {
+		const char *mod = argv[argi + 1];
+		const char *params = (argi + 2 < argc && argv[argi + 2][0]) ? argv[argi + 2] : "{}";
+		char emod[64];
+		zmesh_json_escape(emod, sizeof(emod), mod);
+		(void)snprintf(req, sizeof(req),
+			       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.mod.call\","
+			       "\"module\":\"%s\",\"params\":%s}\n", emod, params);
 		return send_rpc(sock, req);
 	}
 
-	fprintf(stderr, "zmesh-ctl: unknown command '%s'\n", argv[argi]);
+	fprintf(stderr, "zmesh-ctl: unknown or incomplete command '%s' (try --help)\n", argv[argi]);
 	return 1;
 }

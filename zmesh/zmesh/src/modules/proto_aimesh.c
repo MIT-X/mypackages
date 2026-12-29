@@ -685,7 +685,9 @@ static zmesh_err_t aimesh_decode(const struct zmesh_rx_frame *rx,
 		(void)snprintf(ev->node.name, sizeof(ev->node.name), "%.47s", lldp.sys_name);
 	if (lldp.sys_descr[0])
 		(void)snprintf(ev->node.fw_ver, sizeof(ev->node.fw_ver), "%.31s", lldp.sys_descr);
-	if (lldp.mgmt_ipv4[0])
+	if (lldp.mgmt_ipv4[0] &&
+	    strncmp(lldp.mgmt_ipv4, "127.", 4U) != 0 &&
+	    strcmp(lldp.mgmt_ipv4, "0.0.0.0") != 0)
 		(void)snprintf(ev->node.mgmt_ip, sizeof(ev->node.mgmt_ip), "%s", lldp.mgmt_ipv4);
 
 	ev->node.role = ZMESH_ROLE_AGENT;
@@ -694,7 +696,7 @@ static zmesh_err_t aimesh_decode(const struct zmesh_rx_frame *rx,
 	ev->node.light_state = -1;
 	ev->node.online = true;
 	ev->node.caps_mask = ZMESH_CAP_LED | ZMESH_CAP_LOCATE | ZMESH_CAP_REBOOT |
-			     ZMESH_CAP_RADIO_OVERRIDE | ZMESH_CAP_STEER | ZMESH_CAP_KICK;
+			     ZMESH_CAP_STEER | ZMESH_CAP_KICK;
 	(void)snprintf(ev->summary, sizeof(ev->summary),
 		       "AiMesh LLDP F8:32:E4 (%.24s ip=%.32s)",
 		       ev->node.vendor,
@@ -763,8 +765,10 @@ int zmesh_aimesh_parse_ibox_pkt(const struct zmesh_mod_host_api *host,
 	nd = host->find_or_add_node(host->host_ctx, mac, "aimesh");
 	if (!nd)
 		return -1;
+	/* Unauthenticated packet: never take a node away from another protocol */
+	if (strcmp(nd->proto_id, "aimesh") != 0)
+		return 0;
 
-	(void)snprintf(nd->proto_id, sizeof(nd->proto_id), "aimesh");
 	(void)snprintf(nd->vendor, sizeof(nd->vendor), "%s",
 		       am_contains_icase(prod, "QWRT") ? "QWRT (QMesh)" : "ASUS AiMesh");
 	if (!nd->model[0] || strcmp(nd->model, "QWRT") == 0)
@@ -774,7 +778,7 @@ int zmesh_aimesh_parse_ibox_pkt(const struct zmesh_mod_host_api *host,
 	if (sender_ip && sender_ip[0])
 		(void)snprintf(nd->mgmt_ip, sizeof(nd->mgmt_ip), "%s", sender_ip);
 	nd->caps_mask |= ZMESH_CAP_LED | ZMESH_CAP_LOCATE | ZMESH_CAP_REBOOT |
-			 ZMESH_CAP_RADIO_OVERRIDE | ZMESH_CAP_STEER | ZMESH_CAP_KICK;
+			 ZMESH_CAP_STEER | ZMESH_CAP_KICK;
 	if (!nd->tx_status[0])
 		(void)snprintf(nd->tx_status, sizeof(nd->tx_status), "discovered");
 
@@ -831,7 +835,7 @@ static const char *akm_to_aimesh_auth(uint8_t akm_mask, const char *pass)
 	return "psk2";
 }
 
-static size_t build_wireless_cfg_json(const struct aimesh_runtime *am,
+__attribute__((noinline)) static size_t build_wireless_cfg_json(const struct aimesh_runtime *am,
 				      const struct zmesh_mod_host_api *host,
 				      bool is_rpt,
 				      char *out, size_t out_cap)
@@ -860,7 +864,7 @@ static size_t build_wireless_cfg_json(const struct aimesh_runtime *am,
 	return (size_t)n;
 }
 
-static size_t pack_encrypted_cm_tlv(const uint8_t key32[32],
+__attribute__((noinline)) static size_t pack_encrypted_cm_tlv(const uint8_t key32[32],
 				    uint32_t tlv_type,
 				    const char *json_str,
 				    uint8_t *out, size_t out_cap)
@@ -884,17 +888,36 @@ static size_t pack_encrypted_cm_tlv(const uint8_t key32[32],
 	return AIMESH_TLV_HDR_LEN + ct_len;
 }
 
-static void parse_aimesh_radios_from_join(struct zmesh_node_ir *nd,
+/* Channels as the node reports them; nothing is assumed when it does not */
+__attribute__((noinline)) static void am_take_channels(struct zmesh_node_ir *nd, const char *jb, size_t jlen)
+{
+	static const char *const k[2] = { "ch2g", "ch5g" };
+	uint8_t i;
+	int ch;
+
+	for (i = 0U; i < 2U && i < nd->radio_count; ++i) {
+		struct zmesh_radio_ir *r = &nd->radios[i];
+
+		if (!am_json_int(jb, jlen, k[i], &ch))
+			continue;
+		if (i == 0U ? (ch >= 1 && ch <= 14) : (ch >= 36 && ch <= 177)) {
+			r->channel = (uint8_t)ch;
+			r->valid |= ZMESH_RV_CHANNEL;
+		} else {
+			r->channel = 0U;
+			r->valid &= (uint16_t)~ZMESH_RV_CHANNEL;
+		}
+	}
+}
+
+__attribute__((noinline)) static void parse_aimesh_radios_from_join(struct zmesh_node_ir *nd,
 					  const char *jb, size_t jlen)
 {
 	char b2[24] = "", b5[24] = "";
-	int ch2 = 6, ch5 = 36;
 	struct zmesh_radio_ir *r0, *r1;
 
 	(void)am_json_str(jb, jlen, "ap2g", b2, sizeof(b2));
 	(void)am_json_str(jb, jlen, "ap5g", b5, sizeof(b5));
-	(void)am_json_int(jb, jlen, "ch2g", &ch2);
-	(void)am_json_int(jb, jlen, "ch5g", &ch5);
 
 	if (nd->radio_count < 2U)
 		nd->radio_count = 2U;
@@ -902,9 +925,6 @@ static void parse_aimesh_radios_from_join(struct zmesh_node_ir *nd,
 	r0 = &nd->radios[0];
 	r0->present = true;
 	r0->band = 0U;
-	r0->channel = (uint8_t)(ch2 > 0 ? ch2 : 6);
-	r0->bw_mhz = 40U;
-	(void)snprintf(r0->htmode, sizeof(r0->htmode), "HE40");
 	if (!b2[0] || !zmesh_parse_mac(b2, r0->bssid)) {
 		memcpy(r0->bssid, nd->al_mac, 6U);
 		r0->bssid_verified = false; /* FG-ZRM-10: guessed BSSID from AL MAC */
@@ -917,9 +937,6 @@ static void parse_aimesh_radios_from_join(struct zmesh_node_ir *nd,
 	r1 = &nd->radios[1];
 	r1->present = true;
 	r1->band = 1U;
-	r1->channel = (uint8_t)(ch5 > 14 ? ch5 : 149);
-	r1->bw_mhz = 80U;
-	(void)snprintf(r1->htmode, sizeof(r1->htmode), "HE80");
 	if (!b5[0] || !zmesh_parse_mac(b5, r1->bssid)) {
 		memcpy(r1->bssid, nd->al_mac, 6U);
 		r1->bssid[5] ^= 0x01U;
@@ -929,9 +946,10 @@ static void parse_aimesh_radios_from_join(struct zmesh_node_ir *nd,
 				      !zmesh_mac_is_zero(r1->bssid));
 	}
 	memcpy(r1->ruid, r1->bssid, 6U);
+	am_take_channels(nd, jb, jlen);
 }
 
-static void parse_aimesh_stalist(const struct zmesh_mod_host_api *host,
+__attribute__((noinline)) static void parse_aimesh_stalist(const struct zmesh_mod_host_api *host,
 				 struct zmesh_node_ir *nd,
 				 const char *jb, size_t jlen)
 {
@@ -944,9 +962,17 @@ static void parse_aimesh_stalist(const struct zmesh_mod_host_api *host,
 	const char *end = jb + jlen;
 	uint64_t sweep_ms = host->now_ms;
 	unsigned found = 0U;
+	bool empty_list = false;
 
 	if (!p)
 		p = jb;
+	if (arr && *p == '[') {
+		const char *q = p + 1;
+
+		while (q < end && isspace((unsigned char)*q))
+			q++;
+		empty_list = (q < end && *q == ']');
+	}
 
 	while (p < end) {
 		const char *ob = memchr(p, '{', (size_t)(end - p));
@@ -1033,12 +1059,25 @@ static void parse_aimesh_stalist(const struct zmesh_mod_host_api *host,
 		found++;
 	}
 
-	if (arr && found > 0U && host->prune_node_clients && sweep_ms > 0ULL)
+	if (arr && (found > 0U || empty_list) && host->prune_node_clients && sweep_ms > 0ULL)
 		host->prune_node_clients(host->host_ctx, nd->al_mac,
 					 ZMESH_CLI_SRC_OEM_WIFI, sweep_ms);
 }
 
 /* ---- TCP 7788 Handshake & Encrypted Message Processor ---- */
+
+__attribute__((noinline)) static int handle_tcp_req_ku(struct aimesh_runtime *am,
+						       struct aimesh_tcp_conn *c)
+{
+	uint8_t inner[AIMESH_TLV_HDR_LEN + 640];
+	size_t ilen = cm_tlv_pack(inner, sizeof(inner), CM_SUB_PUB_OR_NC,
+				  am->spki_pem, am->spki_pem_len);
+	if (ilen == 0U)
+		return -1;
+	c->tx_len = cm_tlv_pack(c->tx_buf, sizeof(c->tx_buf),
+				CM_TLV_RES_KU, inner, ilen);
+	return (c->tx_len > 0U) ? 0 : -1;
+}
 
 static int handle_tcp_cm_tlv(struct aimesh_runtime *am,
 			     const struct zmesh_mod_host_api *host,
@@ -1049,16 +1088,8 @@ static int handle_tcp_cm_tlv(struct aimesh_runtime *am,
 	c->tx_len = 0U;
 	c->tx_off = 0U;
 
-	if (tlv_type == CM_TLV_REQ_KU) {
-		uint8_t inner[AIMESH_TLV_HDR_LEN + 640];
-		size_t ilen = cm_tlv_pack(inner, sizeof(inner), CM_SUB_PUB_OR_NC,
-					  am->spki_pem, am->spki_pem_len);
-		if (ilen == 0U)
-			return -1;
-		c->tx_len = cm_tlv_pack(c->tx_buf, sizeof(c->tx_buf),
-					CM_TLV_RES_KU, inner, ilen);
-		return (c->tx_len > 0U) ? 0 : -1;
-	}
+	if (tlv_type == CM_TLV_REQ_KU)
+		return handle_tcp_req_ku(am, c);
 
 	if (tlv_type == CM_TLV_REQ_NC) {
 		uint8_t pt[128], ns[32], km[32], nc[32], sk_in[96];
@@ -1197,63 +1228,55 @@ static int handle_tcp_cm_tlv(struct aimesh_runtime *am,
 		}
 
 		{
-			bool need_auth = (tlv_type == CM_TLV_REQ_JOIN ||
-					  tlv_type == CM_TLV_REQ_GKEY ||
-					  tlv_type == CM_TLV_REQ_RPT);
-			bool peer_authorized = false;
-			bool unbound = false;
+			bool records_peer = (tlv_type == CM_TLV_REQ_JOIN ||
+					     tlv_type == CM_TLV_REQ_GKEY ||
+					     tlv_type == CM_TLV_REQ_RPT);
+			bool unbound = !zmesh_mac_is_zero(c->peer_mac) && host->is_node_unbound &&
+				       host->is_node_unbound(host->host_ctx, c->peer_mac);
+			bool admitted = false;
 
-			if (!zmesh_mac_is_zero(c->peer_mac)) {
-				unbound = host->is_node_unbound &&
-					  host->is_node_unbound(host->host_ctx, c->peer_mac);
-				if (unbound && !host->pairing_open) {
-					am_forget_auth_peer(am, c->peer_mac);
-					zmesh_wipe_secret(jbuf, AIMESH_MAX_TLV_BODY + 1U);
-					free(jbuf);
-					free(resp_json);
-					return -1;
-				}
-				if (!unbound) {
-					struct zmesh_node_ir *existing = host->find_node
-						? host->find_node(host->host_ctx, c->peer_mac) : NULL;
-					if ((existing && existing->encrypted_ready) ||
-					    am_is_auth_peer(am, c->peer_mac))
-						peer_authorized = true;
-				}
+			if (unbound && !host->pairing_open)
+				am_forget_auth_peer(am, c->peer_mac);
+			/*
+			 * The key exchange is anonymous, so every encrypted message
+			 * needs the pairing window or a peer paired as AiMesh before.
+			 * encrypted_ready and host->peer_admitted() do not count: they
+			 * also hold for nodes of other protocols, whose MAC anyone can
+			 * put into the JSON.
+			 */
+			if (!zmesh_mac_is_zero(c->peer_mac))
+				admitted = host->pairing_open || am_is_auth_peer(am, c->peer_mac);
+			if (admitted && host->find_or_add_node) {
+				nd = host->find_or_add_node(host->host_ctx, c->peer_mac, "aimesh");
+				if (nd && strcmp(nd->proto_id, "aimesh") != 0)
+					admitted = false;
 			}
-
-			if (need_auth && (zmesh_mac_is_zero(c->peer_mac) ||
-					  (!peer_authorized && !host->pairing_open))) {
+			if (!admitted) {
 				zmesh_wipe_secret(jbuf, AIMESH_MAX_TLV_BODY + 1U);
 				free(jbuf);
 				free(resp_json);
 				return -1;
 			}
 
-			if (!zmesh_mac_is_zero(c->peer_mac)) {
-				if (need_auth && (host->pairing_open || peer_authorized))
-					am_record_auth_peer(am, c->peer_mac);
-				if (host->find_or_add_node)
-					nd = host->find_or_add_node(host->host_ctx, c->peer_mac, "aimesh");
-				sess = find_or_alloc_sess(am, c->peer_mac);
-				if (sess) {
-					memcpy(sess->sk, c->sk, 32U);
-					sess->has_sk = true;
-					if (c->peer_ip[0])
-						(void)snprintf(sess->peer_ip, sizeof(sess->peer_ip),
-							       "%s", c->peer_ip);
-				}
+			if (records_peer)
+				am_record_auth_peer(am, c->peer_mac);
+			sess = find_or_alloc_sess(am, c->peer_mac);
+			if (sess) {
+				memcpy(sess->sk, c->sk, 32U);
+				sess->has_sk = true;
+				if (c->peer_ip[0])
+					(void)snprintf(sess->peer_ip, sizeof(sess->peer_ip),
+						       "%s", c->peer_ip);
 			}
 		}
 
 		if (nd) {
-			(void)snprintf(nd->proto_id, sizeof(nd->proto_id), "aimesh");
 			nd->encrypted_ready = true;
 			nd->need_re_pair = false;
 			if (c->peer_ip[0] && !nd->mgmt_ip[0])
 				(void)snprintf(nd->mgmt_ip, sizeof(nd->mgmt_ip), "%s", c->peer_ip);
 			nd->caps_mask |= ZMESH_CAP_LED | ZMESH_CAP_LOCATE | ZMESH_CAP_REBOOT |
-					 ZMESH_CAP_RADIO_OVERRIDE | ZMESH_CAP_STEER | ZMESH_CAP_KICK;
+					 ZMESH_CAP_STEER | ZMESH_CAP_KICK;
 		}
 
 		refresh_cfg_ver(am, host);
@@ -1315,6 +1338,8 @@ static int handle_tcp_cm_tlv(struct aimesh_runtime *am,
 				nd->link_rssi_dbm = (int8_t)(rssi < -100 ? -100 : rssi);
 				nd->backhaul = ZMESH_LINK_WIFI_4ADDR;
 			}
+			if (nd)
+				am_take_channels(nd, jbuf, jlen);
 			if ((uint32_t)rpt_ver != am->cfg_ver || (sess && sess->pending_sync)) {
 				if (build_wireless_cfg_json(am, host, true, resp_json, 2048U) > 0U) {
 					if (sess) {

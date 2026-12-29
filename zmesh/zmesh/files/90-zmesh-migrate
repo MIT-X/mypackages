@@ -1,116 +1,250 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# One-time seamless migration from legacy /etc/config/zte_mesh to /etc/config/zmesh
-[ -f /etc/config/zte_mesh ] || exit 0
+# Seamless idempotent migration:
+#  1) Legacy /etc/config/zte_mesh -> /etc/config/zmesh
+#  2) Legacy v1 flat zmesh.global / bss / node -> v3 4-layer AC schema (FG-AC-16)
+
+CONFDIR="${ZMESH_UCI_CONFDIR:-/etc/config}"
+UCI="uci -c $CONFDIR"
+[ -f "$CONFDIR/zmesh" ] || [ -f "$CONFDIR/zte_mesh" ] || exit 0
 dirty=0
 
-uci -q get zmesh.global >/dev/null 2>&1 || {
-	uci set zmesh.global='zmesh'
+$UCI -q get zmesh.global >/dev/null 2>&1 || {
+	[ -f "$CONFDIR/zmesh" ] || : > "$CONFDIR/zmesh"
+	$UCI set zmesh.global='zmesh'
 	dirty=1
 }
 
-if [ "$(uci -q get zmesh.global._migrated_zte_mesh 2>/dev/null || echo 0)" != "1" ]; then
-	old_ssid="$(uci -q get zte_mesh.global.ssid 2>/dev/null || true)"
-	old_key="$(uci -q get zte_mesh.global.passphrase 2>/dev/null || uci -q get zte_mesh.global.key 2>/dev/null || true)"
+# Phase 1: Legacy /etc/config/zte_mesh -> /etc/config/zmesh
+if [ -f "$CONFDIR/zte_mesh" ]; then
+	if [ "$($UCI -q get zmesh.global._migrated_zte_mesh 2>/dev/null || echo 0)" != "1" ]; then
+		old_ssid="$($UCI -q get zte_mesh.global.ssid 2>/dev/null || true)"
+		old_key="$($UCI -q get zte_mesh.global.passphrase 2>/dev/null || $UCI -q get zte_mesh.global.key 2>/dev/null || true)"
 
-	for opt in enabled role arch_mode bridge network blind_plug_wan oem_direct_pair \
-		fttr_cascade wps_gate_1905 fttr_auto_enroll ssid key passphrase encryption \
-		ssid_5g key_5g encryption_5g ssid_5gh key_5gh encryption_5gh \
-		hidden smart_connect essid_suffix mlo_enable beacon_interval \
-		guest_enabled guest_ssid guest_key guest_duration_hours \
-		iot_enabled iot_ssid iot_key wifi5_compat led_enabled \
-		band_steering band_steer roam_11k ieee80211k roam_11v ieee80211v \
-		roam_11r ieee80211r mobility_domain ft_over_ds \
-		roam_rssi_2g roam_rssi_5g roam_rssi_threshold rssi_steer_threshold \
-		roam_hysteresis roam_cooldown roam_auto_steer roam_force \
-		backhaul_mode backhaul_band backhaul_channel mesh_id mesh_key mesh_rssi_threshold \
-		fast_roam_offload woe_offload acl_mode onboard_state controller_id \
-		mesh_token market_sign mesh_v2 fttr_slave user_disabled \
-		tp_al_mac tp_token_ssid tp_token_hist; do
-		val="$(uci -q get "zte_mesh.global.${opt}" 2>/dev/null || true)"
-		[ -n "$val" ] || continue
-		case "$opt" in
-			ssid)
-				# Do not overwrite with factory placeholder SSID when key is empty
-				[ "$old_ssid" = "ZWRT" ] && [ -z "$old_key" ] && continue
-				uci set "zmesh.global.ssid=${val}"
-				;;
-			key)
-				[ -z "$(uci -q get zmesh.global.passphrase 2>/dev/null || true)" ] && \
-					uci set "zmesh.global.passphrase=${val}"
-				;;
-			role)
-				case "$val" in
-					main|auto) val="controller" ;;
-					slave) val="agent" ;;
-				esac
-				uci set "zmesh.global.role=${val}"
-				;;
-			arch_mode)
-				[ "$val" = "zwrt_hybrid" ] && val="zmesh_hybrid"
-				uci set "zmesh.global.arch_mode=${val}"
-				;;
-			ieee80211r)
-				[ -z "$(uci -q get zmesh.global.roam_11r 2>/dev/null || true)" ] && \
-					uci set "zmesh.global.roam_11r=${val}"
-				;;
-			ieee80211k)
-				[ -z "$(uci -q get zmesh.global.roam_11k 2>/dev/null || true)" ] && \
-					uci set "zmesh.global.roam_11k=${val}"
-				;;
-			ieee80211v)
-				[ -z "$(uci -q get zmesh.global.roam_11v 2>/dev/null || true)" ] && \
-					uci set "zmesh.global.roam_11v=${val}"
-				;;
-			band_steer)
-				[ -z "$(uci -q get zmesh.global.band_steering 2>/dev/null || true)" ] && \
-					uci set "zmesh.global.band_steering=${val}"
-				;;
-			rssi_steer_threshold)
-				[ -z "$(uci -q get zmesh.global.roam_rssi_threshold 2>/dev/null || true)" ] && \
-					uci set "zmesh.global.roam_rssi_threshold=${val}"
-				;;
-			woe_offload)
-				[ -z "$(uci -q get zmesh.global.fast_roam_offload 2>/dev/null || true)" ] && \
-					uci set "zmesh.global.fast_roam_offload=${val}"
-				;;
-			*)
-				uci set "zmesh.global.${opt}=${val}"
-				;;
-		esac
-	done
+		for opt in enabled role arch_mode bridge network \
+			fttr_cascade wps_gate_1905 fttr_auto_enroll ssid key passphrase encryption \
+			ssid_5g key_5g encryption_5g ssid_5gh key_5gh encryption_5gh \
+			hidden smart_connect essid_suffix beacon_interval \
+			guest_enabled guest_ssid guest_key guest_duration_hours \
+			iot_enabled iot_ssid iot_key wifi5_compat led_enabled \
+			band_steering band_steer roam_11k ieee80211k roam_11v ieee80211v \
+			roam_11r ieee80211r mobility_domain \
+			roam_rssi_2g roam_rssi_5g roam_rssi_threshold rssi_steer_threshold \
+			roam_hysteresis roam_auto_steer roam_force \
+			backhaul_channel mesh_id mesh_key mesh_rssi_threshold \
+			fast_roam_offload woe_offload acl_mode onboard_state controller_id \
+			mesh_token fttr_slave user_disabled \
+			tp_al_mac tp_token_ssid tp_token_hist; do
+			val="$($UCI -q get "zte_mesh.global.${opt}" 2>/dev/null || true)"
+			[ -n "$val" ] || continue
+			case "$opt" in
+				ssid)
+					[ "$old_ssid" = "ZWRT" ] && [ -z "$old_key" ] && continue
+					$UCI set "zmesh.global.ssid=${val}"
+					;;
+				key)
+					[ -z "$($UCI -q get zmesh.global.passphrase 2>/dev/null || true)" ] && \
+						$UCI set "zmesh.global.passphrase=${val}"
+					;;
+				role)
+					case "$val" in
+						main) val="controller" ;;
+						slave) val="agent" ;;
+					esac
+					$UCI set "zmesh.global.role=${val}"
+					;;
+				arch_mode)
+					[ "$val" = "zwrt_hybrid" ] && val="zmesh_hybrid"
+					$UCI set "zmesh.global.arch_mode=${val}"
+					;;
+				ieee80211r)
+					[ -z "$($UCI -q get zmesh.global.roam_11r 2>/dev/null || true)" ] && \
+						$UCI set "zmesh.global.roam_11r=${val}"
+					;;
+				ieee80211k)
+					[ -z "$($UCI -q get zmesh.global.roam_11k 2>/dev/null || true)" ] && \
+						$UCI set "zmesh.global.roam_11k=${val}"
+					;;
+				ieee80211v)
+					[ -z "$($UCI -q get zmesh.global.roam_11v 2>/dev/null || true)" ] && \
+						$UCI set "zmesh.global.roam_11v=${val}"
+					;;
+				band_steer)
+					[ -z "$($UCI -q get zmesh.global.band_steering 2>/dev/null || true)" ] && \
+						$UCI set "zmesh.global.band_steering=${val}"
+					;;
+				rssi_steer_threshold)
+					[ -z "$($UCI -q get zmesh.global.roam_rssi_threshold 2>/dev/null || true)" ] && \
+						$UCI set "zmesh.global.roam_rssi_threshold=${val}"
+					;;
+				woe_offload)
+					[ -z "$($UCI -q get zmesh.global.fast_roam_offload 2>/dev/null || true)" ] && \
+						$UCI set "zmesh.global.fast_roam_offload=${val}"
+					;;
+				*)
+					$UCI set "zmesh.global.${opt}=${val}"
+					;;
+			esac
+		done
 
-	for mac in $(uci -q get zte_mesh.global.acl_mac 2>/dev/null || true); do
-		uci add_list "zmesh.global.acl_mac=${mac}"
-	done
+		for mac in $($UCI -q get zte_mesh.global.acl_mac 2>/dev/null || true); do
+			$UCI add_list "zmesh.global.acl_mac=${mac}"
+		done
 
-	uci set zmesh.global.zte_acd='1'
-	uci set zmesh.global._migrated_zte_mesh='1'
-	dirty=1
-else
-	for opt in tp_token_ssid tp_token_hist user_disabled fttr_slave; do
-		[ -n "$(uci -q get "zmesh.global.${opt}" 2>/dev/null || true)" ] && continue
-		val="$(uci -q get "zte_mesh.global.${opt}" 2>/dev/null || true)"
-		[ -n "$val" ] || continue
-		uci set "zmesh.global.${opt}=${val}"
+		$UCI set zmesh.global._migrated_zte_mesh='1'
 		dirty=1
-	done
+	else
+		for opt in tp_token_ssid tp_token_hist user_disabled fttr_slave; do
+			[ -n "$($UCI -q get "zmesh.global.${opt}" 2>/dev/null || true)" ] && continue
+			val="$($UCI -q get "zte_mesh.global.${opt}" 2>/dev/null || true)"
+			[ -n "$val" ] || continue
+			$UCI set "zmesh.global.${opt}=${val}"
+			dirty=1
+		done
+	fi
 fi
 
-if [ "$(uci -q get zmesh.global.role 2>/dev/null || true)" = "auto" ]; then
-	uci set zmesh.global.role='controller'
-	dirty=1
+# Phase 2: Legacy v1 zmesh -> v3 4-layer AC objects (FG-AC-16 idempotent migration)
+if ! $UCI -q show zmesh 2>/dev/null | grep -q "=wlan_profile$"; then
+	[ -n "$($UCI -q get zmesh.global.mgmt_vlan 2>/dev/null || true)" ] || {
+		$UCI set zmesh.global.mgmt_vlan='1'
+		dirty=1
+	}
+	[ -n "$($UCI -q get zmesh.global.default_group 2>/dev/null || true)" ] || {
+		$UCI set zmesh.global.default_group='default'
+		dirty=1
+	}
+
+	g_ssid="$($UCI -q get zmesh.global.ssid 2>/dev/null || true)"
+	g_key="$($UCI -q get zmesh.global.passphrase 2>/dev/null || $UCI -q get zmesh.global.key 2>/dev/null || true)"
+	g_enc="$($UCI -q get zmesh.global.encryption 2>/dev/null || echo sae-mixed)"
+	g_smart="$($UCI -q get zmesh.global.smart_connect 2>/dev/null || echo 1)"
+	g_hidden="$($UCI -q get zmesh.global.hidden 2>/dev/null || echo 0)"
+	g_11k="$($UCI -q get zmesh.global.roam_11k 2>/dev/null || echo 1)"
+	g_11v="$($UCI -q get zmesh.global.roam_11v 2>/dev/null || echo 1)"
+	g_11r="$($UCI -q get zmesh.global.roam_11r 2>/dev/null || echo auto)"
+	g_guest_en="$($UCI -q get zmesh.global.guest_enabled 2>/dev/null || echo 0)"
+	g_iot_en="$($UCI -q get zmesh.global.iot_enabled 2>/dev/null || echo 0)"
+
+	# Materialize wlan_profile sections only when user already configured Wi-Fi
+	if [ -n "$g_ssid" ] && { [ "$g_ssid" != "ZMesh" ] || [ -n "$g_key" ] || [ "$g_enc" = "none" ] || [ "$g_guest_en" = "1" ] || [ "$g_iot_en" = "1" ]; }; then
+		prof_list=""
+		$UCI set zmesh.corp_main='wlan_profile'
+		$UCI set zmesh.corp_main.enabled='1'
+		$UCI set "zmesh.corp_main.ssid=${g_ssid}"
+		[ -n "$g_key" ] && $UCI set "zmesh.corp_main.passphrase=${g_key}"
+		$UCI set "zmesh.corp_main.encryption=${g_enc}"
+		$UCI set zmesh.corp_main.vlan_id='0'
+		$UCI set "zmesh.corp_main.hidden=${g_hidden}"
+		$UCI set zmesh.corp_main.l2_isolate='0'
+		$UCI set "zmesh.corp_main.roam_11k=${g_11k}"
+		$UCI set "zmesh.corp_main.roam_11v=${g_11v}"
+		$UCI set "zmesh.corp_main.roam_11r=${g_11r}"
+		$UCI set zmesh.corp_main.kind='primary'
+		prof_list="corp_main"
+
+		if [ "$g_smart" = "0" ]; then
+			$UCI set zmesh.corp_main.bands='2g'
+			s5="$($UCI -q get zmesh.global.ssid_5g 2>/dev/null || true)"
+			sfx="$($UCI -q get zmesh.global.essid_suffix 2>/dev/null || echo -5G)"
+			[ -n "$s5" ] || s5="${g_ssid}${sfx}"
+			k5="$($UCI -q get zmesh.global.passphrase_5g 2>/dev/null || $UCI -q get zmesh.global.key_5g 2>/dev/null || echo "$g_key")"
+			e5="$($UCI -q get zmesh.global.encryption_5g 2>/dev/null || echo "$g_enc")"
+			[ "$e5" = "none" ] && k5=""
+			$UCI set zmesh.corp_5g='wlan_profile'
+			$UCI set zmesh.corp_5g.enabled='1'
+			$UCI set "zmesh.corp_5g.ssid=${s5}"
+			[ -n "$k5" ] && $UCI set "zmesh.corp_5g.passphrase=${k5}"
+			$UCI set "zmesh.corp_5g.encryption=${e5}"
+			$UCI set zmesh.corp_5g.vlan_id='0'
+			$UCI set zmesh.corp_5g.bands='5g 5gh 6g'
+			$UCI set "zmesh.corp_5g.hidden=${g_hidden}"
+			$UCI set "zmesh.corp_5g.roam_11k=${g_11k}"
+			$UCI set "zmesh.corp_5g.roam_11v=${g_11v}"
+			$UCI set "zmesh.corp_5g.roam_11r=${g_11r}"
+			$UCI set zmesh.corp_5g.kind='primary'
+			prof_list="$prof_list corp_5g"
+		else
+			$UCI set zmesh.corp_main.bands='2g 5g 5gh 6g'
+		fi
+
+		if [ "$g_guest_en" = "1" ]; then
+			gs="$($UCI -q get zmesh.global.guest_ssid 2>/dev/null || echo ZMesh-Guest)"
+			gk="$($UCI -q get zmesh.global.guest_key 2>/dev/null || $UCI -q get zmesh.global.guest_passphrase 2>/dev/null || true)"
+			$UCI set zmesh.guest_net='wlan_profile'
+			$UCI set zmesh.guest_net.enabled='1'
+			$UCI set "zmesh.guest_net.ssid=${gs}"
+			if [ -n "$gk" ]; then
+				$UCI set "zmesh.guest_net.passphrase=${gk}"
+				$UCI set zmesh.guest_net.encryption='psk2'
+			else
+				$UCI set zmesh.guest_net.encryption='none'
+			fi
+			$UCI set zmesh.guest_net.vlan_id='0'
+			$UCI set zmesh.guest_net.bands='2g 5g'
+			$UCI set zmesh.guest_net.l2_isolate='1'
+			$UCI set zmesh.guest_net.roam_11r='0'
+			$UCI set zmesh.guest_net.kind='guest'
+			prof_list="$prof_list guest_net"
+		fi
+
+		if [ "$g_iot_en" = "1" ]; then
+			is_ssid="$($UCI -q get zmesh.global.iot_ssid 2>/dev/null || echo ZMesh-IoT)"
+			ik="$($UCI -q get zmesh.global.iot_key 2>/dev/null || $UCI -q get zmesh.global.iot_passphrase 2>/dev/null || true)"
+			$UCI set zmesh.iot_net='wlan_profile'
+			$UCI set zmesh.iot_net.enabled='1'
+			$UCI set "zmesh.iot_net.ssid=${is_ssid}"
+			if [ -n "$ik" ]; then
+				$UCI set "zmesh.iot_net.passphrase=${ik}"
+				$UCI set zmesh.iot_net.encryption='psk2'
+			else
+				$UCI set zmesh.iot_net.encryption='none'
+			fi
+			$UCI set zmesh.iot_net.vlan_id='0'
+			$UCI set zmesh.iot_net.bands='2g'
+			$UCI set zmesh.iot_net.roam_11k='0'
+			$UCI set zmesh.iot_net.roam_11v='0'
+			$UCI set zmesh.iot_net.roam_11r='0'
+			$UCI set zmesh.iot_net.kind='iot'
+			prof_list="$prof_list iot_net"
+		fi
+
+		$UCI -q get zmesh.default >/dev/null 2>&1 || {
+			$UCI set zmesh.default='ap_group'
+			$UCI set zmesh.default.name='Default Campus Group'
+			$UCI set zmesh.default.balance_enable='0'
+			$UCI set zmesh.default.soft_max_sta='32'
+			$UCI set zmesh.default.chan_util_limit='75'
+		}
+		$UCI -q delete zmesh.default.profiles 2>/dev/null || true
+		for pid in $prof_list; do
+			$UCI add_list "zmesh.default.profiles=${pid}"
+		done
+		dirty=1
+	fi
+
+	$UCI -q get zmesh.security >/dev/null 2>&1 || {
+		acl_m="$($UCI -q get zmesh.global.acl_mode 2>/dev/null || echo disabled)"
+		$UCI set zmesh.security='ac_guard'
+		$UCI set "zmesh.security.acl_mode=${acl_m}"
+		$UCI set zmesh.security.wids_passive_enable='1'
+		$UCI set zmesh.security.poe_watchdog_max_resets_24h='3'
+		for mac in $($UCI -q get zmesh.global.acl_mac 2>/dev/null || true); do
+			$UCI add_list "zmesh.security.acl_macs=${mac}"
+		done
+		dirty=1
+	}
 fi
 
 # Clear obsolete legacy agent_disabled flag (replaced by user_disabled + enabled)
-if [ -n "$(uci -q get zmesh.global.agent_disabled 2>/dev/null || true)" ]; then
-	uci delete zmesh.global.agent_disabled 2>/dev/null || true
+if [ -n "$($UCI -q get zmesh.global.agent_disabled 2>/dev/null || true)" ]; then
+	$UCI delete zmesh.global.agent_disabled 2>/dev/null || true
 	dirty=1
 fi
-if [ -n "$(uci -q get zte_mesh.global.agent_disabled 2>/dev/null || true)" ]; then
-	uci delete zte_mesh.global.agent_disabled 2>/dev/null || true
-	uci commit zte_mesh 2>/dev/null || true
+if [ -n "$($UCI -q get zte_mesh.global.agent_disabled 2>/dev/null || true)" ]; then
+	$UCI delete zte_mesh.global.agent_disabled 2>/dev/null || true
+	$UCI commit zte_mesh 2>/dev/null || true
 fi
 
-[ "$dirty" -eq 1 ] && uci commit zmesh
+[ "$dirty" -eq 1 ] && $UCI commit zmesh
 exit 0

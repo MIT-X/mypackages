@@ -156,7 +156,9 @@ static void roam_move_done(struct zmeshd_roam_engine *eng,
 	size_t i;
 
 	e->btm_inflight = false;
+	e->btm_from_weak = false;
 	e->reject_streak = 0U;
+	e->reject_from_weak = false;
 	e->cooldown_until_ms = now_ms + roam_accept_lock_ms(eng);
 	e->last_accept_ms = now_ms;
 	eng->btm_accepted++;
@@ -374,11 +376,13 @@ zmeshd_roam_observe_sta(struct zmeshd_roam_engine *eng,
 
 			sm_dbm = zmeshd_roam_smoothed_dbm(e);
 			/*
-			 * M4-T2 / M4-R3: Signal recovery >= -62 dBm unlocks rejection exponential
-			 * backoff immediately while preserving any 30s post-accept stability lock!
+			 * M4-T2 / M4-R3: Signal recovery >= -62 dBm unlocks weak-signal roam
+			 * rejection backoff immediately while preserving any post-accept
+			 * stability lock, without clearing strong-signal band-steering backoff!
 			 */
-			if (e->reject_streak > 0U && sm_dbm >= -62) {
+			if (e->reject_streak > 0U && e->reject_from_weak && sm_dbm >= -62) {
 				e->reject_streak = 0U;
+				e->reject_from_weak = false;
 				if (!e->btm_inflight)
 					e->cooldown_until_ms = 0ULL;
 			}
@@ -411,7 +415,7 @@ void zmeshd_roam_notify_sta_left(struct zmeshd_roam_engine *eng,
 	if (!e || (owner_al && memcmp(e->owner_al, owner_al, 6U) != 0))
 		return;
 	for (b = 0U; b < 3U; ++b) {
-		if (zmesh_mac_is_zero(left_bssid) ||
+		if (!left_bssid || zmesh_mac_is_zero(left_bssid) ||
 		    memcmp(e->band_bssid_on_owner[b], left_bssid, 6U) == 0) {
 			memset(e->band_bssid_on_owner[b], 0, 6U);
 			e->band_seen_ms_on_owner[b] = 0ULL;
@@ -420,6 +424,8 @@ void zmeshd_roam_notify_sta_left(struct zmeshd_roam_engine *eng,
 		}
 	}
 	e->is_mlo_active = (active_bands >= 2U);
+	if (active_bands == 0U)
+		e->has_rssi = false;
 }
 
 bool zmeshd_roam_is_sta_weak_ready(const struct zmeshd_roam_engine *eng,
@@ -574,8 +580,12 @@ static void roam_apply_reject_backoff(struct zmeshd_roam_engine *eng,
 				      uint64_t now_ms)
 {
 	uint64_t wait_ms;
+	bool was_inflight = e->btm_inflight;
 
 	e->btm_inflight = false;
+	e->reject_from_weak = was_inflight ? e->btm_from_weak :
+			      (e->has_rssi && zmeshd_roam_smoothed_dbm(e) < -62);
+	e->btm_from_weak = false;
 	if (e->reject_streak < 10U)
 		e->reject_streak++;
 	{
@@ -617,6 +627,7 @@ void zmeshd_roam_mark_btm_sent(struct zmeshd_roam_engine *eng,
 			memcpy(e->btm_target_bssid, dst_bssid, 6U);
 		if (e->has_rssi)
 			rssi = zmeshd_roam_smoothed_dbm(e);
+		e->btm_from_weak = (e->has_rssi && rssi < -62);
 	}
 	if (is_hard)
 		eng->hard_btm_sent++;
@@ -667,6 +678,8 @@ void zmeshd_roam_on_pin_changed(struct zmeshd_roam_engine *eng,
 	e->bounce_until_ms = 0ULL;
 	e->cooldown_until_ms = 0ULL;
 	e->reject_streak = 0U;
+	e->reject_from_weak = false;
+	e->btm_from_weak = false;
 	memset(e->move_ms, 0, sizeof(e->move_ms));
 	roam_meas_reset(e);
 }

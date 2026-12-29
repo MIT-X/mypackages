@@ -26,12 +26,48 @@
 			"path": "zmesh/quick"
 		}
 	},
+	"admin/network/zmesh/networks": {
+		"title": "Wireless Networks (VLAN)",
+		"order": 22,
+		"action": {
+			"type": "view",
+			"path": "zmesh/networks"
+		}
+	},
+	"admin/network/zmesh/groups": {
+		"title": "AP Groups & RRM",
+		"order": 25,
+		"action": {
+			"type": "view",
+			"path": "zmesh/groups"
+		}
+	},
 	"admin/network/zmesh/nodes": {
 		"title": "Nodes",
 		"order": 30,
 		"action": {
 			"type": "view",
 			"path": "zmesh/nodes"
+		}
+	},
+	"admin/network/zmesh/roompon": {
+		"title": "Stock FTTR Slaves",
+		"order": 35,
+		"action": {
+			"type": "view",
+			"path": "zmesh/roompon"
+		},
+		"depends": {
+			"fs": { "/usr/share/zmesh/roompon": "file" },
+			"uci": { "zte_fttr": true }
+		}
+	},
+	"admin/network/zmesh/security": {
+		"title": "WIDS & Access Guard",
+		"order": 38,
+		"action": {
+			"type": "view",
+			"path": "zmesh/security"
 		}
 	},
 	"admin/network/zmesh/advanced": {

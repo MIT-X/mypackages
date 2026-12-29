@@ -21,7 +21,8 @@
 extern "C" {
 #endif
 
-#define ZMESHD_LOCAL_MAX_VAPS   ZMESH_MAX_RADIOS
+/* Guest, IoT and additional networks count as well */
+#define ZMESHD_LOCAL_MAX_VAPS   16U
 #define ZMESHD_LOCAL_MAX_STAS   64U
 
 typedef void (*zmeshd_hapd_sta_ev_fn)(const uint8_t sta_mac[6],
@@ -84,10 +85,10 @@ struct zmeshd_local_hapd {
 	uint64_t                reconnects;
 
 	/* Event callbacks */
-	zmeshd_hapd_sta_ev_fn      on_sta_ev;
-	zmeshd_hapd_btm_resp_fn    on_btm_resp;
+	zmeshd_hapd_sta_ev_fn   on_sta_ev;
+	zmeshd_hapd_btm_resp_fn on_btm_resp;
 	zmeshd_hapd_beacon_resp_fn on_beacon_resp;
-	void                      *cb_ctx;
+	void                   *cb_ctx;
 };
 
 void zmeshd_local_hapd_init(struct zmeshd_local_hapd *lh,

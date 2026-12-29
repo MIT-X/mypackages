@@ -50,6 +50,8 @@ static zmesh_err_t easymesh_decode(const struct zmesh_rx_frame *rx,
 		prof = zmesh_tlv_find(rx->tlvs, ZMESH_TLV_MULTIAP_PROFILE);
 		if (prof && prof->len >= 1U)
 			map_ver = prof->val[0];
+		if (map_ver >= 2U)
+			ev->node.caps_mask |= (ZMESH_CAP_EASYMESH_R2 | ZMESH_CAP_8021Q_VAP);
 		zmesh_1905_extract_topo_tlvs(rx->tlvs, &ev->node);
 	} else {
 		ev->node.role = ZMESH_ROLE_AGENT;
