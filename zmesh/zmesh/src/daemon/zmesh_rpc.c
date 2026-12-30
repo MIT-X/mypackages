@@ -247,16 +247,18 @@ static size_t format_nodes_json(struct zmeshd_state *st, char *out, size_t out_s
 		zmesh_json_escape(eprof, sizeof(eprof), nd->profile_id);
 		zmesh_json_escape(efw, sizeof(efw), nd->fw_ver);
 		zmesh_json_escape(ehw, sizeof(ehw), nd->hw_ver);
+		char ebhport[32];
 		zmesh_json_escape(eip, sizeof(eip), nd->mgmt_ip);
 		zmesh_json_escape(elay, sizeof(elay), nd->eth_layout);
 		zmesh_json_escape(etxst, sizeof(etxst), nd->tx_status);
+		zmesh_json_escape(ebhport, sizeof(ebhport), nd->backhaul_port);
 
 		n = snprintf(out + pos, out_sz - pos,
 			     "%s{\"node_id\":\"%s\",\"al_mac\":\"%s\",\"name\":\"%s\","
 			     "\"vendor\":\"%s\",\"model\":\"%s\",\"serial_number\":\"%s\",\"gpon_sn\":\"%s\",\"proto_id\":\"%s\","
 			     "\"profile_id\":\"%s\",\"ip\":\"%s\",\"fw_ver\":\"%s\","
 			     "\"hw_ver\":\"%s\",\"eth_layout\":\"%s\",\"role\":\"%s\","
-			     "\"backhaul_type\":\"%s\",\"hops\":%u,\"link_rssi_dbm\":%d,"
+			     "\"backhaul_type\":\"%s\",\"backhaul_port\":\"%s\",\"hops\":%u,\"link_rssi_dbm\":%d,"
 			     "\"link_tx_mbps\":%u,\"link_rx_mbps\":%u,\"light_state\":%d,"
 			     "\"encrypted_ready\":%s,\"need_re_pair\":%s,\"tx_status\":\"%s\","
 			     "\"ssh_managed\":%s,\"online\":%s,\"rx_packets\":%u,"
@@ -269,7 +271,7 @@ static size_t format_nodes_json(struct zmeshd_state *st, char *out, size_t out_s
 			     evend, emod, esn, esn, eproto,
 			     eprof, eip, efw,
 			     ehw, elay, zmesh_role_name(nd->role),
-			     backhaul_name(nd->backhaul),
+			     backhaul_name(nd->backhaul), ebhport,
 			     (unsigned)(nd->hops ? nd->hops : 1U),
 			     (int)nd->link_rssi_dbm,
 			     (unsigned)nd->link_tx_mbps, (unsigned)nd->link_rx_mbps,

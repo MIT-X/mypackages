@@ -13,7 +13,7 @@ HELPER=/usr/libexec/zmesh-backhaul
 MARK=/var/run/zmesh-backhaul.controller
 
 wanted() {
-	local enabled fttr_slave role policy
+	local enabled fttr_slave role policy phy
 
 	config_load zmesh
 	config_get_bool enabled global enabled 1
@@ -22,7 +22,14 @@ wanted() {
 	config_get policy global backhaul_policy 'wired'
 	[ "$enabled" = 1 ] && [ "$fttr_slave" = 0 ] && [ "$role" != agent ] || return 1
 	[ "$(uci -q get prplmesh.config.enabled)" != 1 ] || return 1
-	[ "$policy" = auto ] || [ "$policy" = wireless ]
+	[ "$policy" = auto ] || [ "$policy" = wireless ] || return 1
+
+	# A wired controller can still have wireless children. Only the local
+	# watcher needs a radio. Allow configured devices to probe late.
+	for phy in /sys/class/ieee80211/*/index; do
+		[ ! -e "$phy" ] || return 0
+	done
+	uci -q get 'wireless.@wifi-device[0]' >/dev/null
 }
 
 start_service() {
@@ -57,5 +64,6 @@ service_stopped() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "zmesh"
+	procd_add_reload_trigger "zmesh" "wireless"
+	procd_add_raw_trigger "zmesh.phy.add" 1000 /etc/init.d/zmesh-backhaul reload
 }

@@ -633,6 +633,41 @@ int main(int argc, char **argv)
 			renew_tick(st, now);
 #endif
 			zmeshd_run_roam_arbitrator_tick(st, now);
+			if (st->role == ZMESH_ROLE_CONTROLLER && st->net.l2_active) {
+				static uint64_t last_fdb_bh_ms;
+				if (last_fdb_bh_ms == 0ULL || now - last_fdb_bh_ms >= 2000ULL) {
+					size_t ni;
+					last_fdb_bh_ms = now;
+					for (ni = 0U; ni < st->node_count; ++ni) {
+						struct zmesh_node_ir *nd = &st->nodes[ni];
+						uint32_t ifidx = 0U;
+						char ifn[IFNAMSIZ];
+						if (!nd->online || nd->link_tier != 0U || nd->hops > 1U)
+							continue;
+						if (memcmp(nd->al_mac, st->net.local_mac, 6U) == 0)
+							continue;
+						if (nd->backhaul != ZMESH_LINK_WIRED &&
+						    nd->backhaul != ZMESH_LINK_WIFI_4ADDR)
+							continue;
+						if (!zmeshd_datapath_lookup_fdb_port(&st->dp, &st->net,
+										     nd->al_mac, &ifidx,
+										     ifn, sizeof(ifn)) ||
+						    !ifn[0])
+							continue;
+						if (zmeshd_datapath_is_wds_if(ifn)) {
+							nd->backhaul = ZMESH_LINK_WIFI_4ADDR;
+							(void)snprintf(nd->backhaul_port,
+								       sizeof(nd->backhaul_port), "%s", ifn);
+						} else if (!zmeshd_datapath_is_pure_local_ap_if(ifn) &&
+							   strncasecmp(ifn, "mesh", 4U) != 0) {
+							if (nd->backhaul == ZMESH_LINK_WIFI_4ADDR)
+								nd->backhaul = ZMESH_LINK_WIRED;
+							(void)snprintf(nd->backhaul_port,
+								       sizeof(nd->backhaul_port), "%s", ifn);
+						}
+					}
+				}
+			}
 			st->last_tick_ms = now;
 		}
 		if (st->net.l2_active && now - st->last_beacon_ms >= ZMESH_BEACON_INTERVAL_MS) {

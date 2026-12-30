@@ -892,8 +892,10 @@ static bool wsc_m2_per_band(struct zmeshd_state *st, const uint8_t src_mac[6],
 	rc = host_send_cmdu_frag(st, src_mac, ZMESH_CMDU_AP_AUTOCFG_WSC, mid, 0U,
 				 st->m2_tlv_buf, len);
 	zmesh_wipe_secret(st->m2_tlv_buf, len);
-	fprintf(stderr, "zmeshd: WSC M2 tx band=%s bss=%u len=%zu acd=%d rc=%d\n",
-		band_name((uint8_t)band), n, len, wsc_m2_manufacturer(st) != NULL, rc);
+	fprintf(stderr, "zmeshd: WSC M2 tx band=%s bss=%u len=%zu map=0x%02x acd=%d rc=%d\n",
+		band_name((uint8_t)band), n, len,
+		(unsigned)(st->wsc_sess.map_bss_flags ? st->wsc_sess.map_bss_flags : 0x20U),
+		wsc_m2_manufacturer(st) != NULL, rc);
 	return rc == (int)ZMESH_OK;
 }
 
@@ -1222,6 +1224,9 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 	if (nidx >= 0 && with_acl)
 		st->node_renew[nidx].acl = true;
 
+	/* EasyMesh Multi-AP Backhaul BSS (0x60 = FH|BH) when wireless/auto backhaul is enabled */
+	st->wsc_sess.map_bss_flags = (st->bh_policy != ZMESH_BH_MODE_WIRED) ? 0x60U : 0x20U;
+
 	if (wsc_m2_per_band(st, src_mac, ruid, mid, tlvs)) {
 		wsc_m2_sent(st, src_mac, widx, bands);
 	} else if (wsc_m2_split(st, tlvs, st->m2_intents, rf)) {
@@ -1254,8 +1259,9 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 					log_akm = st->intent.akm_mask_5g;
 			}
 		}
-		fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x\n",
-			txlen, log_ssid, (unsigned)log_akm);
+		fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x map=0x%02x\n",
+			txlen, log_ssid, (unsigned)log_akm,
+			(unsigned)(st->wsc_sess.map_bss_flags ? st->wsc_sess.map_bss_flags : 0x20U));
 		(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905, txbuf, txlen);
 		wsc_m2_sent(st, src_mac, widx, bands);
 	}

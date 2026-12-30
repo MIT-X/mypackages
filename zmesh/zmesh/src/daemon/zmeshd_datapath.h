@@ -149,6 +149,9 @@ bool zmeshd_datapath_exec_roam_flush(struct zmeshd_datapath *dp, struct zmeshd_n
 				     uint32_t new_ifindex, const char *new_ifname,
 				     uint64_t now_ms);
 
+/* Check whether an interface name is a 4-addr WDS wireless backhaul virtual port */
+bool zmeshd_datapath_is_wds_if(const char *ifname);
+
 /* Check whether an interface name is a pure local non-WDS wireless fronthaul AP VAP */
 bool zmeshd_datapath_is_pure_local_ap_if(const char *ifname);
 

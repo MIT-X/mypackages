@@ -44,6 +44,36 @@ assert.equal(bypass.natNote, '上游');
 assert.equal(core.uplink({ role: 'lan', up: true }).status, 'LAN 已连接');
 assert.equal(core.uplink({ role: 'lan', up: false }).status, 'LAN 未连接');
 
+// Cellular/CPE uplink is labelled "CPE" instead of wired "WAN" (PR #115)
+const cpe = core.uplink({ role: 'wan', cellular: true, up: true, ip: '10.135.15.155' });
+assert.equal(cpe.name, 'CPE');
+assert.equal(cpe.status, '网络正常');
+assert.equal(cpe.rxNote, 'CPE 实际接收速率');
+assert.equal(cpe.txNote, 'CPE 实际发送速率');
+assert.equal(cpe.ipLabel, 'CPE IPv4');
+assert.equal(cpe.natNote, 'CPE');
+assert.equal(core.uplink({ role: 'wan', cellular: true, up: false }).status, 'CPE 未连接');
+assert.equal(core.ipStatus({ role: 'wan', cellular: true, up: false }, null, 110).text, 'CPE IPv4 未连接');
+assert.equal(core.uplink({ role: 'lan', cellular: true, bypass: true, up: true }).name, 'LAN');
+
+// Shared physical WAN rate_device override (PR #103)
+const shared = {
+	wan: { ...wan, rate_device: 'eth1' },
+	wans: [
+		{ name: 'wan', up: true, device: 'pppoe-wan' },
+		{ name: 'wan2', up: true, device: 'pppoe-wan2' }
+	]
+};
+const notes = core.uplink(shared.wans[1], shared.wan.rate_device);
+assert.equal(notes.rxNote, '网口 eth1 接收速率');
+assert.equal(notes.txNote, '网口 eth1 发送速率');
+const auto = { ...shared, wan };
+const partial = [shared.wans[0], { ...shared.wans[1], up: false }];
+assert.notEqual(core.wanRateKey(shared), core.wanRateKey(auto));
+assert.notEqual(core.wanRateKey(shared), core.wanRateKey({ wan: { rate_device: 'eth2' } }));
+assert.equal(core.wanRateKey(shared), core.wanRateKey({ ...shared, wans: partial }));
+assert.notEqual(core.wanRateKey(auto), core.wanRateKey({ ...auto, wans: partial }));
+
 assert.equal(core.delta(10, 20, 3), null);
 assert.equal(core.delta(20, 10, 0), null);
 assert.equal(core.delta(40, 10, 3), 10);

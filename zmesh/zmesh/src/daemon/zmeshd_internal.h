@@ -301,6 +301,7 @@ struct zmeshd_state {
 	 * hostapd, no Renew; IPC and module poll entries only.
 	 */
 	bool                       mgmt_only;
+	uint8_t                    bh_policy; /* ZMESH_BH_MODE_*: survives st->bh wipe for EasyMesh WDS */
 	struct zmesh_wsc_backhaul  bh;	/* for the slaves, present: not wired only */
 
 	/* Enterprise AC v3.1 store, 6-domain reconciler scratch & off-stack poll buffers */

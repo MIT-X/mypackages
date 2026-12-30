@@ -207,17 +207,18 @@ generate_json_config() {
 
 	# Not backhaul_mode: that one was 'auto' everywhere and did nothing
 	config_get backhaul_policy global backhaul_policy 'wired'
-	if [ "$backhaul_policy" != wired ] && [ ! -x /usr/libexec/zmesh-backhaul ]; then
-		logger -t zmeshd -p daemon.warn \
-			"backhaul_policy $backhaul_policy needs the package zmesh-backhaul, wired is used"
-		# The nodes would look for a mesh that is not there
-		backhaul_policy=wired
-	fi
 	config_get backhaul_channel global backhaul_channel '36'
 	case "$backhaul_channel" in ''|*[!0-9]*) backhaul_channel=36 ;; esac
 	config_get mesh_id global mesh_id 'ZMesh-11S-BACKHAUL'
 	config_get mesh_key global mesh_key ''
-	if [ "$backhaul_policy" != wired ] && [ "$role" != agent ] && [ "${#mesh_key}" -lt 8 ]; then
+	if [ "$backhaul_policy" != wired ] && [ ! -x /usr/libexec/zmesh-backhaul ]; then
+		logger -t zmeshd -p daemon.info \
+			"backhaul_policy $backhaul_policy: zmesh-backhaul (802.11s) not installed, using EasyMesh WDS only"
+		# Clear 802.11s credentials so ZWRT agents do not look for a missing mesh0,
+		# while keeping backhaul_policy for EasyMesh Multi-AP WDS (0x60)
+		mesh_id=""
+		mesh_key=""
+	elif [ "$backhaul_policy" != wired ] && [ "$role" != agent ] && [ "${#mesh_key}" -lt 8 ]; then
 		mesh_key=$(hexdump -vn 12 -e '1/1 "%02x"' /dev/urandom)
 		uci -q batch <<-EOT
 			set zmesh.global.mesh_key='$mesh_key'

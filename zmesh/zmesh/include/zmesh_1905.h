@@ -184,6 +184,7 @@ struct zmesh_wsc_session {
 	struct zmesh_wsc_radio_cfg rcfg; /* M2: to send once, or received */
 	struct zmesh_wsc_acl acl; /* the same for the MAC list */
 	struct zmesh_wsc_m2_override m2_ov;
+	uint8_t map_bss_flags; /* WFA Multi-AP Extension in M2 ConfigData (0 -> 0x20 FH-only, 0x60 FH+BH) */
 	bool    active;
 };
 

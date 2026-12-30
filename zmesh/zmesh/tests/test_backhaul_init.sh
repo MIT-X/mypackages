@@ -6,6 +6,8 @@ set -e
 FILES=$(cd "$(dirname "$0")/../files" && pwd)
 T=$(mktemp -d)
 clean() {
+	rm -f "${T:?}/phys/radio0/index" "${T:?}/hotplug" "${T:?}/event"
+	rmdir "${T:?}/phys/radio0" "${T:?}/phys" 2>/dev/null || true
 	rm -f "${T:?}/helper" "${T:?}/log" "${T:?}/procd" "${T:?}/mark" "${T:?}/zmeshd" "${T:?}/backhaul" \
 		"${T:?}/run/zmeshd.json"
 	rmdir "${T:?}/run" "${T:?}" 2>/dev/null || true
@@ -14,11 +16,18 @@ trap clean EXIT
 fail() { echo "FAIL: $*"; cat "$T/log"; exit 1; }
 
 for i in zmeshd zmesh-backhaul; do
-	sed "s#/usr/libexec/zmesh-backhaul#$T/helper#; s#/var/run/zmesh-backhaul.controller#$T/mark#;
-	     s#=/var/run/zmesh#=$T/run#; s#sleep 1#:#" "$FILES/$i.init" > "$T/${i#zmesh-}"
+	sed "s#/sys/class/ieee80211/#$T/phys/#g;
+	     s#/usr/libexec/zmesh-backhaul#$T/helper#; s#/var/run/zmesh-backhaul.controller#$T/mark#;
+	     s#=/var/run/zmesh#=$T/run#; s#/tmp/sysinfo/model#/dev/null#g; s#sleep 1#:#" "$FILES/$i.init" > "$T/${i#zmesh-}"
 done
 
+sed "s#/var/run/zmesh/local_wifi_wait#$T/wait#g; s#/usr/libexec/zmesh/sync-local-wifi#/bin/false#g" \
+	"$FILES/20-zmesh-local-wifi" > "$T/hotplug"
+
 _bh_policy=wired
+_wifi_device=0
+mkdir -p "$T/phys/radio0"
+echo 0 > "$T/phys/radio0/index"
 clients=
 config_load() { :; }
 config_foreach() { [ "$2" != client ] || for i in $clients; do "$1" "$i"; done; }
@@ -36,7 +45,16 @@ config_get() {
 	esac
 }
 config_get_bool() { config_get "$@"; }
-uci() { return 1; }
+uci() {
+	[ "$*" = '-q get wireless.@wifi-device[0]' ] && [ "$_wifi_device" = 1 ] || return 1
+	echo wifi-device
+}
+procd_add_reload_trigger() { echo "$*"; }
+procd_add_raw_trigger() { echo "$*"; }
+ubus() {
+	[ "$1 $2" = "call service" ] && [ "$3" = event ] || return 1
+	echo "$4" > "$T/event"
+}
 logger() { echo "$*" >> "$T/log"; }
 procd_open_instance() { echo start >> "$T/procd"; }
 procd_set_param() { :; }
@@ -55,10 +73,11 @@ watcher() {
 	grep -c start "$T/procd" || true
 }
 
-# Not installed: wired only, and the log says why
+# Not installed: keep policy for EasyMesh WDS, clear 802.11s mesh_id/mesh_key, and log why
 [ "$(given wired)" = wired ] && [ ! -s "$T/log" ] || fail "wired"
-[ "$(given auto)" = wired ] || fail "auto without the package"
-grep -q 'needs the package zmesh-backhaul' "$T/log" || fail "no message of zmeshd"
+[ "$(given auto)" = auto ] || fail "auto without the package"
+grep -q '"mesh_id": ""' "$T/run/zmeshd.json" && grep -q '"mesh_key": ""' "$T/run/zmeshd.json" || fail "802.11s creds not cleared"
+grep -q 'using EasyMesh WDS only' "$T/log" || fail "no message of zmeshd"
 [ "$(watcher auto)" = 0 ] && grep -q 'zmesh-backhaul is not installed' "$T/log" || fail "watcher without the package"
 [ ! -e "$T/mark" ] || fail "mark"
 [ "$(watcher wired)" = 0 ] && [ ! -s "$T/log" ] || fail "message for wired"
@@ -70,6 +89,32 @@ printf '#!/bin/sh\n' > "$T/helper"
 chmod +x "$T/helper"
 [ "$(given auto)" = auto ] && [ "$(given wireless)" = wireless ] && [ ! -s "$T/log" ] || fail "with the package"
 [ "$(watcher auto)" = 1 ] && [ -e "$T/mark" ] && [ ! -s "$T/log" ] || fail "watcher"
+
+# No PHY or wireless configuration on a wired controller. Keep the
+# policy for the children, but stop any old local watcher.
+rm "$T/phys/radio0/index"
+[ "$(watcher auto)" = 0 ] && [ ! -e "$T/mark" ] || fail "empty PHY class"
+rmdir "$T/phys/radio0" "$T/phys"
+[ "$(watcher wireless)" = 0 ] && [ ! -e "$T/mark" ] || fail "no PHY class"
+[ "$(given auto)" = auto ] || fail "no local radio changed the policy"
+[ "$(. "$T/backhaul"; service_triggers)" = 'zmesh wireless
+zmesh.phy.add 1000 /etc/init.d/zmesh-backhaul reload' ] || fail "reload triggers"
+# A hotplug add after service startup may be the first sign of a radio:
+# wifi config alone does not emit a config.change event.
+(ACTION=remove; . "$T/hotplug")
+[ ! -e "$T/event" ] || fail "hotplug remove"
+mkdir -p "$T/phys/radio0"
+echo 0 > "$T/phys/radio0/index"
+(ACTION=add; . "$T/hotplug")
+[ "$(cat "$T/event")" = '{"type":"zmesh.phy.add","data":{}}' ] || fail "PHY add trigger"
+[ "$(watcher auto)" = 1 ] && [ -e "$T/mark" ] || fail "first PHY added"
+rm "$T/phys/radio0/index"
+_wifi_device=1
+[ "$(watcher auto)" = 1 ] && [ -e "$T/mark" ] || fail "radio probing late"
+[ "$(watcher wired)" = 0 ] && [ ! -e "$T/mark" ] || fail "wired override"
+[ "$(watcher wireless)" = 1 ] && [ -e "$T/mark" ] || fail "configured radio"
+_wifi_device=0
+[ "$(watcher auto)" = 0 ] && [ ! -e "$T/mark" ] || fail "last radio removed"
 
 # Clients: bound to a node, to a band, not bound, to both
 pins() { grep -o '"client_pins": .*' "$T/run/zmeshd.json"; }

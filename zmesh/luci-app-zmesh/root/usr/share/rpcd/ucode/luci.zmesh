@@ -1748,6 +1748,8 @@ function normalize_backhaul(bh) {
 		return 'wired';
 	if (b == 'mwds' || b == 'wds' || b == 'local')
 		return b;
+	if (b == 'wifi_4addr')
+		return 'wds';
 	if (b == 'wireless' || b == 'wifi' || b == '80211s')
 		return '80211s';
 	return 'wired';
@@ -2276,8 +2278,11 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 				matched.distance_m = o.distance_m;
 				matched.optical_health = health;
 				matched.fttr_unis = raw_unis;
-				/* The fibre is cut and the node says that it is on the mesh */
-				if (matched.backhaul_type == '80211s' && !is_on)
+				/* The fibre is cut and the node is online via another backhaul (WDS/802.11s/wired LAN) */
+				if (!is_on && matched.online &&
+				    (matched.backhaul_type == '80211s' || matched.backhaul_type == 'wds' ||
+				     matched.backhaul_type == 'mwds' ||
+				     (matched.backhaul_type == 'wired' && lc('' + (matched.backhaul_port || '')) != 'fttr0')))
 					return;
 				matched.backhaul_type = 'fttr';
 				matched.backhaul_port = 'FTTR0';
@@ -4126,12 +4131,18 @@ const methods = {
 				const r = zmesh_call_ready([ 'pair', 'start' ]);
 				if (!r.ok)
 					return { ok: false, error: r.error || 'zmeshd 服务未就绪' };
+				let wps_started = 0;
+				for (let obj in list_hostapd_objects()) {
+					if (hostapd_do(obj, 'wps_start', null))
+						wps_started++;
+				}
 				return {
 					ok: true,
 					pair_mode: r.result?.pair_mode || 'wps',
 					pair_active: true,
 					pair_remain: +(r.result?.pair_remaining || 120),
-					pair_remaining: +(r.result?.pair_remaining || 120)
+					pair_remaining: +(r.result?.pair_remaining || 120),
+					wps_started: wps_started
 				};
 			}
 
@@ -4826,8 +4837,12 @@ const methods = {
 	roompon_apply: {
 		call: function() {
 			const on = roompon_enabled();
-			if (on && !access(SOCK_PATH))
-				system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd reload >/dev/null 2>&1');
+			if (getenv('ZMESH_DRY_RUN') != '1') {
+				if (on && !access(SOCK_PATH))
+					system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd reload >/dev/null 2>&1');
+				else if (access(SOCK_PATH))
+					system('/etc/init.d/zmeshd reload >/dev/null 2>&1');
+			}
 			return { ok: true, enabled: on };
 		}
 	},
@@ -5315,12 +5330,26 @@ const methods = {
 
 			/* FG-AC-05 Anti-Lockout Uplink Port Check against live reported ports */
 			const live_r = call_ctl([ 'ac-overview' ]);
-			const uplink_ifnames = {};
+			const uplink_ifnames = { fttr0: true };
 			if (live_r.ok && type(live_r.result?.devices) == 'array') {
 				for (let d in live_r.result.devices) {
 					if (lc('' + (d.al_mac || '')) != mac || type(d.ports) != 'array')
 						continue;
 					for (let pt in d.ports) {
+						if (pt.is_uplink === true || pt.role == 'uplink' || pt.role == 'wan') {
+							const ifn = lc(clean_text(pt.ifname || '', 16));
+							if (length(ifn))
+								uplink_ifnames[ifn] = true;
+						}
+					}
+				}
+			}
+			const nodes_r = call_ctl([ 'nodes' ]);
+			if (nodes_r.ok && type(nodes_r.result?.nodes) == 'array') {
+				for (let n in nodes_r.result.nodes) {
+					if (lc('' + (n.al_mac || n.node_id || '')) != mac || type(n.ports) != 'array')
+						continue;
+					for (let pt in n.ports) {
 						if (pt.is_uplink === true || pt.role == 'uplink' || pt.role == 'wan') {
 							const ifn = lc(clean_text(pt.ifname || '', 16));
 							if (length(ifn))

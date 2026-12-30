@@ -932,10 +932,13 @@ ZMESHD_FUNC bool load_json_config(struct zmeshd_state *st, const char *conf_path
 	}
 
 	memset(&st->bh, 0, sizeof(st->bh));
-	if (json_get_str(buf, "backhaul_policy", s, sizeof(s)))
+	st->bh_policy = ZMESH_BH_MODE_WIRED;
+	if (json_get_str(buf, "backhaul_policy", s, sizeof(s))) {
 		st->bh.mode = strcmp(s, "auto") == 0 ? ZMESH_BH_MODE_AUTO :
 			      strcmp(s, "wireless") == 0 ? ZMESH_BH_MODE_WIRELESS :
 			      ZMESH_BH_MODE_WIRED;
+		st->bh_policy = st->bh.mode;
+	}
 	if (json_get_int(buf, "backhaul_channel", &iv) && iv > 0 && iv <= 255)
 		st->bh.channel = (uint8_t)iv;
 	if (json_get_str(buf, "mesh_id", s, sizeof(s)))
@@ -945,7 +948,8 @@ ZMESHD_FUNC bool load_json_config(struct zmeshd_state *st, const char *conf_path
 	st->bh.present = st->bh.mode != ZMESH_BH_MODE_WIRED &&
 			 zmesh_bh_channel_ok(st->bh.channel) && st->bh.mesh_id[0] &&
 			 strlen(st->bh.key) >= 8U;
-	if (st->bh.mode != ZMESH_BH_MODE_WIRED && !st->bh.present)
+	if (st->bh.mode != ZMESH_BH_MODE_WIRED && !st->bh.present &&
+	    (st->bh.mesh_id[0] || st->bh.key[0]))
 		fprintf(stderr, "zmeshd: wireless backhaul not usable: channel %u has to be 36-48 or 149-165, the key 8 characters or longer\n",
 			(unsigned)st->bh.channel);
 	if (!st->bh.present)
@@ -1456,8 +1460,13 @@ ZMESHD_FUNC int upsert_node_idx(struct zmeshd_state *st,
 		/* Only the node itself knows; other frames say wired */
 		if (in->link_tier != 0U)
 			dst->link_tier = in->link_tier;
-		dst->backhaul = dst->link_tier != 0U ?
-				(zmesh_backhaul_tier_t)(dst->link_tier - 1U) : in->backhaul;
+		if (dst->link_tier != 0U) {
+			dst->backhaul = (zmesh_backhaul_tier_t)(dst->link_tier - 1U);
+		} else if (!(in->backhaul == ZMESH_LINK_WIRED &&
+			     dst->backhaul == ZMESH_LINK_WIFI_4ADDR)) {
+			/* Keep FDB-detected 4-addr WDS wireless backhaul until FDB sees wired again */
+			dst->backhaul = in->backhaul;
+		}
 		if (in->hops > 0U)
 			dst->hops = in->hops;
 		if (in->link_rssi_dbm < 0)

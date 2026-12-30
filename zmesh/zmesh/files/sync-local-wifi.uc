@@ -1206,6 +1206,16 @@ for (let r in radios) {
 			del_if_set(psec, 'macfilter');
 			del_if_set(psec, 'maclist');
 		}
+
+		if (wireless_backhaul) {
+			set_if_diff(psec, 'wds', '1');
+			set_if_diff(psec, 'multi_ap', '3');
+			set_if_diff(psec, 'wps_pushbutton', '1');
+		} else {
+			restore_opt(psec, 'wds');
+			restore_opt(psec, 'multi_ap');
+			restore_opt(psec, 'wps_pushbutton');
+		}
 	}
 
 	if (guest_en && (band == '2g' || band == '5g'))

@@ -1,4 +1,5 @@
 'use strict';
+import * as fs from 'fs';
 import {
 	parse_wan_config,
 	strip_vlan,
@@ -9,6 +10,7 @@ import {
 	format_wan_label,
 	resolve_wans,
 	collect_router_ips,
+	read_wan_device_counters,
 	sample_wan_counters,
 	pick_wan_counter
 } from '../packages/maofan-data/root/usr/share/maofan/wan.uc';
@@ -51,6 +53,10 @@ assert_eq(strip_vlan(null), null, 'null dev');
 assert_eq(format_wan_label('wan', 1), 'WAN', 'single label');
 assert_eq(format_wan_label('wan1', 2), 'WAN1', 'multi label 1');
 assert_eq(format_wan_label('wan2', 2), 'WAN2', 'multi label 2');
+assert_eq(format_wan_label('cpe_4', 1, true), 'CPE', 'single cellular label');
+assert_eq(format_wan_label('cpe_4', 2, true, 1), 'CPE', 'cellular with wired peer keeps CPE');
+assert_eq(format_wan_label('cpe_4', 2, true, 2), 'CPE', 'multiple cellular strips _4 suffix');
+assert_eq(format_wan_label('cpe2_4', 2, true, 2), 'CPE2', 'multiple cellular label 2 strips _4');
 
 // 3. Single WAN + wan6 compatibility
 let single_dump = [
@@ -267,5 +273,128 @@ assert_eq(r_cpe_nocarrier.signature, 'wwan', '#60 only active wwan selected');
 
 let r_cpe_carrier = resolve_wans('auto', cpe_dump, zones_cpe, { carriers: { eth1: true } });
 assert_eq(r_cpe_carrier.total_count, 2, '#60 plugged-in down wan still reported');
+
+// 19. Cellular/CPE uplink detection & label (PR #115)
+let cpe4_dump = [
+	{ interface: 'lan', up: true, l3_device: 'br-lan', device: 'br-lan', proto: 'static', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }] },
+	{ interface: 'cpe', up: true, l3_device: 'eth1', device: 'eth1', proto: 'wwan' },
+	{ interface: 'cpe_4', up: true, l3_device: 'eth1', device: 'eth1', proto: 'dhcp', metric: 10, 'ipv4-address': [{ address: '10.135.15.155', mask: 8 }], route: [{ target: '0.0.0.0', mask: 0, nexthop: '10.0.0.1' }] },
+	{ interface: 'cpe_6', up: true, l3_device: 'eth1', device: 'eth1', proto: 'dhcpv6', 'ipv6-address': [{ address: '2409:8d5a:c64:374::1', mask: 64 }] }
+];
+let zones_cpe4 = [
+	{ name: 'lan', network: ['lan'] },
+	{ name: 'wan', network: ['cpe'] }
+];
+let r_cpe4 = resolve_wans('auto', cpe4_dump, zones_cpe4);
+assert_eq(r_cpe4.total_count, 1, 'CPE companions merge into single WAN');
+assert_eq(r_cpe4.signature, 'cpe_4', 'CPE selects cpe_4');
+assert_eq(r_cpe4.wans[0].label, 'CPE', 'CPE single label');
+assert_eq(r_cpe4.wans[0].cellular, true, 'CPE cellular flag');
+assert_eq(r_cpe4.wans[0].ipv6_addr, '2409:8d5a:c64:374::1', 'cpe_6 IPv6 paired');
+
+let cpe4_multi_dump = [
+	{ interface: 'lan', up: true, l3_device: 'br-lan', device: 'br-lan', proto: 'static', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }] },
+	{ interface: 'cpe', up: true, l3_device: 'eth1', device: 'eth1', proto: 'wwan' },
+	{ interface: 'cpe_4', up: true, l3_device: 'eth1', device: 'eth1', proto: 'dhcp', metric: 10, 'ipv4-address': [{ address: '10.135.15.155', mask: 8 }], route: [{ target: '0.0.0.0', mask: 0, nexthop: '10.0.0.1' }] },
+	{ interface: 'cpe_6', up: true, l3_device: 'eth1', device: 'eth1', proto: 'dhcpv6', 'ipv6-address': [{ address: '2409:8d5a:c64:374::1', mask: 64 }] },
+	{ interface: 'wan', up: true, l3_device: 'eth0', device: 'eth0', proto: 'dhcp', metric: 20, 'ipv4-address': [{ address: '192.168.10.2', mask: 24 }], route: [{ target: '0.0.0.0', mask: 0, nexthop: '192.168.10.1' }] }
+];
+let zones_mixed = [
+	{ name: 'lan', network: ['lan'] },
+	{ name: 'wan', network: ['wan', 'cpe'] }
+];
+let r_mixed = resolve_wans('auto', cpe4_multi_dump, zones_mixed);
+assert_eq(r_mixed.total_count, 2, 'mixed wired+cpe count');
+assert_eq(r_mixed.signature, 'cpe_4,wan', 'mixed sorted by metric');
+assert_eq(r_mixed.wans[0].label, 'CPE', 'mixed CPE label');
+assert_eq(r_mixed.wans[0].cellular, true, 'mixed CPE flag');
+assert_eq(r_mixed.wans[1].label, 'WAN', 'mixed wired label');
+assert_eq(r_mixed.wans[1].cellular, false, 'mixed wired flag');
+
+// 20. Two cellular modules keep distinct labels instead of duplicate CPE
+let two_modem_dump = [
+	{ interface: 'lan', up: true, l3_device: 'br-lan', device: 'br-lan', proto: 'static', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }] },
+	{ interface: 'cpe', up: true, l3_device: 'eth1', device: 'eth1', proto: 'wwan' },
+	{ interface: 'cpe_4', up: true, l3_device: 'eth1', device: 'eth1', proto: 'dhcp', metric: 10, 'ipv4-address': [{ address: '10.135.15.155', mask: 8 }], route: [{ target: '0.0.0.0', mask: 0, nexthop: '10.0.0.1' }] },
+	{ interface: 'cpe2', up: true, l3_device: 'eth2', device: 'eth2', proto: 'wwan' },
+	{ interface: 'cpe2_4', up: true, l3_device: 'eth2', device: 'eth2', proto: 'dhcp', metric: 20, 'ipv4-address': [{ address: '10.136.15.155', mask: 8 }], route: [{ target: '0.0.0.0', mask: 0, nexthop: '10.136.0.1' }] }
+];
+let zones_two_modems = [
+	{ name: 'lan', network: ['lan'] },
+	{ name: 'wan', network: ['cpe', 'cpe2'] }
+];
+let r_two_modems = resolve_wans('auto', two_modem_dump, zones_two_modems);
+assert_eq(r_two_modems.total_count, 2, 'two cellular modules count');
+assert_eq(r_two_modems.signature, 'cpe_4,cpe2_4', 'two cellular signature');
+assert_eq(r_two_modems.wans[0].label, 'CPE', 'first cellular strips _4 label');
+assert_eq(r_two_modems.wans[1].label, 'CPE2', 'second cellular strips _4 label');
+assert_eq(r_two_modems.wans[0].cellular, true, 'first cellular flag');
+assert_eq(r_two_modems.wans[1].cellular, true, 'second cellular flag');
+
+// 20b. Standard LuCI Wi-Fi repeater ("Join Network" creates interface "wwan", proto "dhcp", dev "phy0-sta0") must NOT be mislabelled CPE
+let wifi_wwan_dump = [
+	{ interface: 'lan', up: true, l3_device: 'br-lan', device: 'br-lan', proto: 'static', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }] },
+	{ interface: 'wwan', up: true, l3_device: 'phy0-sta0', device: 'phy0-sta0', proto: 'dhcp', metric: 10, 'ipv4-address': [{ address: '192.168.50.8', mask: 24 }], route: [{ target: '0.0.0.0', mask: 0, nexthop: '192.168.50.1' }] }
+];
+let r_wifi_wwan = resolve_wans('auto', wifi_wwan_dump, [{ name: 'lan', network: ['lan'] }, { name: 'wan', network: ['wwan'] }]);
+assert_eq(r_wifi_wwan.wans[0].cellular, false, 'Wi-Fi STA wwan is not cellular');
+assert_eq(r_wifi_wwan.wans[0].label, 'WAN', 'Wi-Fi STA wwan keeps WAN label');
+
+// 21. Shared physical WAN port override (PR #103): keep per-link rates, count only parent in totals
+let p103_prev = {
+	'pppoe-wan1': { rx: 1000, tx: 500, mono: 100 },
+	'pppoe-wan2': { rx: 2000, tx: 200, mono: 100 }
+};
+let p103_links = [
+	{ dev: 'pppoe-wan1', rx: 4000, tx: 2000, per_wan_only: true },
+	{ dev: 'pppoe-wan2', rx: 5000, tx: 1400, per_wan_only: true },
+	{ dev: 'eth1', rx: 40000, tx: 8000 }
+];
+let p103_warmup = sample_wan_counters(p103_prev, p103_links, 103, 3);
+assert_eq(p103_warmup.has_sample, false, 'no aggregate until parent has a baseline');
+assert_eq(p103_warmup.per_dev['pppoe-wan2'].rx, 1000, 'wan2 still sampled during warmup');
+p103_links[0].rx += 900;
+p103_links[1].tx += 1200;
+p103_links[2].rx += 30000;
+p103_links[2].tx += 6000;
+let p103_shared = sample_wan_counters(p103_warmup.next_prev, p103_links, 106, 3);
+assert_eq(p103_shared.total_rx_rate, 10000, 'only shared device contributes to rx rate');
+assert_eq(p103_shared.total_tx_rate, 2000, 'only shared device contributes to tx rate');
+assert_eq(p103_shared.total_drx, 30000, 'daily rx counted once');
+assert_eq(p103_shared.total_dtx, 6000, 'daily tx counted once');
+assert_eq(p103_shared.per_dev['pppoe-wan1'].rx, 300, 'wan1 remains independent');
+assert_eq(p103_shared.per_dev['pppoe-wan2'].tx, 400, 'wan2 remains independent');
+p103_links[2].rx = 10;
+assert_eq(sample_wan_counters(p103_shared.next_prev, p103_links, 109, 3).has_sample, false, 'no link substitution on parent reset');
+
+if (fs.access('/sys/class/net/lo/statistics/rx_bytes')) {
+	let info = { role: 'wan', wans: [{ name: 'wan', device: 'lo', up: true }] };
+	for (let invalid in [null, '', '../lo', 'missing-device-00']) {
+		let auto = read_wan_device_counters(info, invalid);
+		assert_eq(auto.rate_device, null, 'invalid or absent override uses auto mode');
+		assert_eq(auto.list[0].dev, 'lo', 'auto counter retained');
+		assert(!auto.list[0].per_wan_only, 'auto counter contributes to totals');
+	}
+	let manual = read_wan_device_counters(info, 'lo');
+	assert_eq(manual.rate_device, 'lo', 'valid override selected');
+	assert_eq(length(manual.list), 1, 'existing counter not added again');
+	for (let path in (fs.glob('/sys/class/net/*/statistics/rx_bytes') ?? [])) {
+		let dev = split(path, '/')[4];
+		if (dev == 'lo')
+			continue;
+		let separate = read_wan_device_counters(info, dev);
+		assert_eq(length(separate.list), 2, 'retain both link and aggregate counters');
+		assert_eq(separate.by_wan.wan.dev, 'lo', 'WAN still references its own counter');
+		assert(separate.list[0].per_wan_only && !separate.list[1].per_wan_only, 'only override included in totals');
+		break;
+	}
+	info.wans[0].device = 'missing-device-00';
+	assert_eq(read_wan_device_counters(info, 'lo').list[0].dev, 'lo', 'parent available without link counters');
+	info.role = 'lan';
+	assert_eq(read_wan_device_counters(info, 'lo').rate_device, null, 'bypass unaffected');
+	info.role = 'wan';
+	info.wans[0].up = false;
+	assert_eq(read_wan_device_counters(info, 'lo').rate_device, null, 'all WANs down');
+}
 
 print('ALL_WAN_UC_TESTS_PASSED\n');
